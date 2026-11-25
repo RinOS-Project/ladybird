@@ -119,15 +119,6 @@ source_set("filewatcher") {
   frameworks = []
   if (current_os == "linux" || current_os == "rinos") {
     sources += [ "FileWatcherInotify.cpp" ]
-  } else if (current_os == "mac") {
-    sources += [ "FileWatcherMacOS.mm" ]
-    frameworks += [
-      "CoreFoundation.framework",
-      "CoreServices.framework",
-      "Foundation.framework",
-    ]
-  } else {
-    sources += [ "FileWatcherUnimplemented.cpp" ]
   }
 }
 
@@ -138,7 +129,7 @@ source_set("timezonewatcher") {
   frameworks = []
   if (current_os == "rinos") {
     sources += [ "TimeZoneWatcherRinOS.cpp" ]
-  } else if (current_os == "linux" || current_os == "bsd") {
+  } else if (current_os == "linux") {
     sources += [ "TimeZoneWatcherUnix.cpp" ]
   } else if (current_os == "mac") {
     sources += [ "TimeZoneWatcherMacOS.mm" ]

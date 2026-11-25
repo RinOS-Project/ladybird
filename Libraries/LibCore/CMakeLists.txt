@@ -63,10 +63,11 @@ include(CheckIncludeFile)
 
 check_include_file(sys/inotify.h HAVE_INOTIFY)
 
-if (HAVE_INOTIFY)
+if (LINUX OR AK_OS_RINOS)
+    if (NOT HAVE_INOTIFY)
+        message(FATAL_ERROR "LibCore FileWatcher requires sys/inotify.h on Linux and RinOS")
+    endif()
     list(APPEND SOURCES FileWatcherInotify.cpp)
-else()
-    list(APPEND SOURCES FileWatcherUnimplemented.cpp)
 endif()
 
 # FIXME: Implement ProcessStatistics for Windows and *BSD
@@ -80,7 +81,7 @@ endif()
 
 if (AK_OS_RINOS AND NOT LINUX AND NOT BSD AND NOT LAGOM_TOOLS_ONLY)
     list(APPEND SOURCES TimeZoneWatcherRinOS.cpp)
-elseif (LINUX OR BSD)
+elseif (LINUX)
     list(APPEND SOURCES TimeZoneWatcherUnix.cpp)
 elseif (APPLE AND NOT IOS)
     list(APPEND SOURCES TimeZoneWatcherMacOS.mm)
