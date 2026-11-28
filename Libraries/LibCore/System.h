@@ -32,6 +32,9 @@
 #else
 #    include <io.h>
 
+#    ifndef AT_FDCWD
+#        define AT_FDCWD (-100)
+#    endif
 #    define O_CLOEXEC O_NOINHERIT
 #    define STDIN_FILENO to_fd(reinterpret_cast<void*>(_get_osfhandle(_fileno(stdin))))
 #    define STDOUT_FILENO to_fd(reinterpret_cast<void*>(_get_osfhandle(_fileno(stdout))))
@@ -60,6 +63,13 @@ struct sockaddr;
 #endif
 
 namespace Core::System {
+
+#if defined(AK_OS_WINDOWS)
+// Internal marker carried from File::OpenMode to the Windows backend. Windows
+// LibCore does not currently open synchronous handles with overlapped I/O, so
+// this marker is rejected before the CRT sees it.
+inline constexpr int nonblocking_open_flag = 0x40000000;
+#endif
 
 #if !defined(AK_OS_MACOS) && !defined(AK_OS_HAIKU)
 ErrorOr<int> accept4(int sockfd, struct sockaddr*, socklen_t*, int flags);

@@ -34,6 +34,13 @@ ErrorOr<NonnullOwnPtr<File>> File::adopt_fd(int fd, OpenMode mode, ShouldCloseFi
         return Error::from_errno(EINVAL);
     }
 
+#if defined(AK_OS_WINDOWS)
+    // Windows handles opened by LibCore use synchronous I/O. Accepting this
+    // mode would make reads and writes block despite the caller's request.
+    if (has_flag(mode, OpenMode::Nonblocking))
+        return Error::from_errno(ENOTSUP);
+#endif
+
     auto file = TRY(adopt_nonnull_own_or_enomem(new (nothrow) File(mode, should_close_file_descriptor)));
     file->m_fd = fd;
     return file;
@@ -90,11 +97,10 @@ int File::open_mode_to_options(OpenMode mode)
     if (!has_flag(mode, OpenMode::KeepOnExec))
         flags |= O_CLOEXEC;
     if (has_flag(mode, OpenMode::Nonblocking)) {
-#if !defined(AK_OS_WINDOWS)
-        flags |= O_NONBLOCK;
+#if defined(AK_OS_WINDOWS)
+        flags |= System::nonblocking_open_flag;
 #else
-        dbgln("Core::File::OpenMode::Nonblocking is not implemented");
-        VERIFY_NOT_REACHED();
+        flags |= O_NONBLOCK;
 #endif
     }
 

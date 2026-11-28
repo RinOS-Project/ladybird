@@ -29,6 +29,9 @@ int windows_socketpair(SOCKET socks[2], int make_overlapped);
 
 ErrorOr<int> open(StringView path, int options, mode_t mode)
 {
+    if (options & nonblocking_open_flag)
+        return Error::from_syscall("open"sv, ENOTSUP);
+
     ByteString str = path;
     int fd = _open(str.characters(), options | O_BINARY | _O_OBTAIN_DIR, mode);
     if (fd < 0)
@@ -171,16 +174,28 @@ ErrorOr<void> mkdir(StringView path, mode_t)
     return {};
 }
 
-ErrorOr<int> openat(int, StringView, int, mode_t)
+ErrorOr<int> openat(int directory_fd, StringView path, int options, mode_t mode)
 {
-    dbgln("Core::System::openat() is not implemented");
-    VERIFY_NOT_REACHED();
+    if (path.is_null())
+        return Error::from_syscall("openat"sv, EFAULT);
+    if (options & nonblocking_open_flag)
+        return Error::from_syscall("openat"sv, ENOTSUP);
+    if (directory_fd != AT_FDCWD)
+        return Error::from_syscall("openat"sv, ENOTSUP);
+
+    return open(path, options, mode);
 }
 
-ErrorOr<struct stat> fstatat(int, StringView, int)
+ErrorOr<struct stat> fstatat(int directory_fd, StringView path, int flags)
 {
-    dbgln("Core::System::fstatat() is not implemented");
-    VERIFY_NOT_REACHED();
+    if (path.is_null())
+        return Error::from_syscall("fstatat"sv, EFAULT);
+    if (directory_fd != AT_FDCWD)
+        return Error::from_syscall("fstatat"sv, ENOTSUP);
+    if (flags != 0)
+        return Error::from_syscall("fstatat"sv, ENOTSUP);
+
+    return stat(path);
 }
 
 ErrorOr<void*> mmap(void* address, size_t size, int protection, int flags, int file_handle, off_t offset, size_t alignment, StringView)
