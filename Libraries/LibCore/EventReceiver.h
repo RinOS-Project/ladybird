@@ -8,6 +8,7 @@
 #pragma once
 
 #include <AK/AtomicRefCounted.h>
+#include <AK/Error.h>
 #include <AK/Forward.h>
 #include <AK/Noncopyable.h>
 #include <AK/StringView.h>
@@ -53,7 +54,9 @@ public:
     bool fast_is() const = delete;
 
     void start_timer(int ms);
+    ErrorOr<void> try_start_timer(int ms);
     void stop_timer();
+    ErrorOr<void> try_stop_timer();
     bool has_timer() const { return m_timer_id; }
 
     void deferred_invoke(Function<void()>);

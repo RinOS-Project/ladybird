@@ -6,9 +6,11 @@
  */
 
 #include <AK/Assertions.h>
+#include <AK/Diagnostics.h>
 #include <LibCore/Event.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/EventReceiver.h>
+#include <errno.h>
 
 namespace Core {
 
@@ -40,20 +42,36 @@ void EventReceiver::timer_event(Core::TimerEvent&)
 
 void EventReceiver::start_timer(int ms)
 {
-    if (m_timer_id) {
-        dbgln("{} {:p} already has a timer!", class_name(), this);
-        VERIFY_NOT_REACHED();
-    }
+    auto result = try_start_timer(ms);
+    if (result.is_error())
+        dbgln("{} timer registration failed: {}", class_name(), result.error());
+}
 
-    m_timer_id = Core::EventLoop::register_timer(*this, ms, true);
+ErrorOr<void> EventReceiver::try_start_timer(int ms)
+{
+    if (ms < 0)
+        return Error::from_errno(EINVAL);
+    if (m_timer_id)
+        return Error::from_errno(EALREADY);
+
+    m_timer_id = TRY(Core::EventLoop::try_register_timer(*this, ms, true));
+    return {};
 }
 
 void EventReceiver::stop_timer()
 {
+    auto result = try_stop_timer();
+    if (result.is_error())
+        dbgln("{} timer cancellation failed: {}", class_name(), result.error());
+}
+
+ErrorOr<void> EventReceiver::try_stop_timer()
+{
     if (!m_timer_id)
-        return;
-    Core::EventLoop::unregister_timer(m_timer_id);
+        return {};
+    auto timer_id = m_timer_id;
     m_timer_id = 0;
+    return Core::EventLoop::try_unregister_timer(timer_id);
 }
 
 void EventReceiver::deferred_invoke(Function<void()> invokee)

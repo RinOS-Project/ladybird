@@ -84,7 +84,9 @@ public:
 
     // The registration functions act upon the current loop of the current thread.
     static intptr_t register_timer(EventReceiver&, int milliseconds, bool should_reload);
+    static ErrorOr<intptr_t> try_register_timer(EventReceiver&, int milliseconds, bool should_reload);
     static void unregister_timer(intptr_t timer_id);
+    static ErrorOr<void> try_unregister_timer(intptr_t timer_id);
 
     static void register_notifier(Badge<Notifier>, Notifier&);
     static ErrorOr<void> try_register_notifier(Badge<Notifier>, Notifier&);

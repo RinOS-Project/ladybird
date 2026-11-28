@@ -27,6 +27,15 @@ public:
 
     virtual intptr_t register_timer(EventReceiver&, int milliseconds, bool should_reload) = 0;
     virtual void unregister_timer(intptr_t timer_id) = 0;
+    virtual ErrorOr<intptr_t> try_register_timer(EventReceiver& receiver, int milliseconds, bool should_reload)
+    {
+        return register_timer(receiver, milliseconds, should_reload);
+    }
+    virtual ErrorOr<void> try_unregister_timer(intptr_t timer_id)
+    {
+        unregister_timer(timer_id);
+        return {};
+    }
 
     virtual void register_notifier(Notifier&) = 0;
     virtual void unregister_notifier(Notifier&) = 0;

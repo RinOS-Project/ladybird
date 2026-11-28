@@ -155,9 +155,19 @@ intptr_t EventLoop::register_timer(EventReceiver& object, int milliseconds, bool
     return EventLoopManager::the().register_timer(object, milliseconds, should_reload);
 }
 
+ErrorOr<intptr_t> EventLoop::try_register_timer(EventReceiver& object, int milliseconds, bool should_reload)
+{
+    return EventLoopManager::the().try_register_timer(object, milliseconds, should_reload);
+}
+
 void EventLoop::unregister_timer(intptr_t timer_id)
 {
     EventLoopManager::the().unregister_timer(timer_id);
+}
+
+ErrorOr<void> EventLoop::try_unregister_timer(intptr_t timer_id)
+{
+    return EventLoopManager::the().try_unregister_timer(timer_id);
 }
 
 void EventLoop::register_notifier(Badge<Notifier>, Notifier& notifier)

@@ -6,6 +6,8 @@
  */
 
 #include <LibCore/Timer.h>
+#include <AK/Diagnostics.h>
+#include <errno.h>
 
 namespace Core {
 
@@ -43,11 +45,26 @@ void Timer::start()
 
 void Timer::start(int interval_ms)
 {
+    auto result = try_start(interval_ms);
+    if (result.is_error())
+        dbgln("Timer::start({}) failed: {}", interval_ms, result.error());
+}
+
+ErrorOr<void> Timer::try_start()
+{
+    return try_start(m_interval_ms);
+}
+
+ErrorOr<void> Timer::try_start(int interval_ms)
+{
     if (m_active)
-        return;
+        return {};
+    if (interval_ms < 0)
+        return Error::from_errno(EINVAL);
     m_interval_ms = interval_ms;
-    start_timer(interval_ms);
+    TRY(try_start_timer(interval_ms));
     m_active = true;
+    return {};
 }
 
 void Timer::restart()
@@ -57,17 +74,37 @@ void Timer::restart()
 
 void Timer::restart(int interval_ms)
 {
+    auto result = try_restart(interval_ms);
+    if (result.is_error())
+        dbgln("Timer::restart({}) failed: {}", interval_ms, result.error());
+}
+
+ErrorOr<void> Timer::try_restart()
+{
+    return try_restart(m_interval_ms);
+}
+
+ErrorOr<void> Timer::try_restart(int interval_ms)
+{
     if (m_active)
-        stop();
-    start(interval_ms);
+        TRY(try_stop());
+    return try_start(interval_ms);
 }
 
 void Timer::stop()
 {
+    auto result = try_stop();
+    if (result.is_error())
+        dbgln("Timer::stop() failed: {}", result.error());
+}
+
+ErrorOr<void> Timer::try_stop()
+{
     if (!m_active)
-        return;
-    stop_timer();
+        return {};
+    auto result = try_stop_timer();
     m_active = false;
+    return result;
 }
 
 void Timer::set_active(bool active)

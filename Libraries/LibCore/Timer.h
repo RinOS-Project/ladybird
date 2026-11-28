@@ -8,6 +8,7 @@
 #pragma once
 
 #include <AK/Function.h>
+#include <AK/Error.h>
 #include <LibCore/EventReceiver.h>
 #include <LibCore/Export.h>
 
@@ -25,9 +26,14 @@ public:
 
     void start();
     void start(int interval_ms);
+    ErrorOr<void> try_start();
+    ErrorOr<void> try_start(int interval_ms);
     void restart();
     void restart(int interval_ms);
+    ErrorOr<void> try_restart();
+    ErrorOr<void> try_restart(int interval_ms);
     void stop();
+    ErrorOr<void> try_stop();
 
     void set_active(bool);
 

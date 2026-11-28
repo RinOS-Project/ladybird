@@ -85,12 +85,15 @@ struct EventLoopTimer final : CompletionPacket {
 
     ~EventLoopTimer()
     {
-        CancelWaitableTimer(timer.handle);
+        if (timer.handle)
+            CancelWaitableTimer(timer.handle);
     }
 
     OwnHandle timer;
     OwnHandle wait_packet;
-    bool is_periodic;
+    bool is_periodic { false };
+    bool wait_packet_associated { false };
+    bool cancel_pending { false };
     WeakPtr<EventReceiver> owner;
 };
 
@@ -155,6 +158,7 @@ struct ThreadData {
 
     // These are only used to register and unregister. The event loop doesn't access these.
     HashMap<intptr_t, NonnullOwnPtr<EventLoopTimer>> timers;
+    HashMap<EventLoopTimer*, NonnullOwnPtr<EventLoopTimer>> cancelled_timers;
     HashMap<Notifier*, NonnullOwnPtr<EventLoopNotifier>> notifiers;
     HashMap<EventLoopNotifier*, NonnullOwnPtr<EventLoopNotifier>> cancelled_notifiers;
 
@@ -245,12 +249,20 @@ ErrorOr<size_t> EventLoopImplementationWindows::pump_with_error(PumpMode pump_mo
             }
             if (packet->type == CompletionType::Timer) {
                 auto* timer = static_cast<EventLoopTimer*>(packet);
+                timer->wait_packet_associated = false;
+                if (timer->cancel_pending) {
+                    auto cancelled_timer = thread_data->cancelled_timers.take(timer);
+                    if (!cancelled_timer.has_value())
+                        return Error::from_errno(EIO);
+                    continue;
+                }
                 if (auto owner = timer->owner.strong_ref())
                     event_queue.post_event(owner, Event::Type::Timer);
                 if (timer->is_periodic) {
                     NTSTATUS status = g_system.NtAssociateWaitCompletionPacket(timer->wait_packet.handle, thread_data->iocp.handle, timer->timer.handle, timer, NULL, 0, 0, NULL);
                     if (!NT_SUCCESS(status))
                         return error_from_ntstatus(status);
+                    timer->wait_packet_associated = true;
                 }
                 continue;
             }
@@ -415,51 +427,89 @@ ErrorOr<void> EventLoopManagerWindows::try_unregister_notifier(Notifier& notifie
 
 intptr_t EventLoopManagerWindows::register_timer(EventReceiver& object, int milliseconds, bool should_reload)
 {
-    VERIFY(milliseconds >= 0);
+    auto result = try_register_timer(object, milliseconds, should_reload);
+    if (result.is_error()) {
+        dbgln("Windows timer registration failed: {}", result.error());
+        return 0;
+    }
+    return result.release_value();
+}
+
+ErrorOr<intptr_t> EventLoopManagerWindows::try_register_timer(EventReceiver& object, int milliseconds, bool should_reload)
+{
+    if (milliseconds < 0)
+        return Error::from_errno(EINVAL);
     auto* thread_data = ThreadData::the();
-    VERIFY(thread_data);
+    if (!thread_data)
+        return Error::from_errno(ENOMEM);
+    if (thread_data->initialization_error.has_value())
+        return Error::copy(thread_data->initialization_error.value());
     auto& timers = thread_data->timers;
 
     // FIXME: This is a temporary fix for issue #3641
     bool manual_reset = static_cast<Timer&>(object).is_single_shot();
-    HANDLE timer = CreateWaitableTimer(NULL, manual_reset, NULL);
-    VERIFY(timer);
+    OwnHandle timer { CreateWaitableTimer(NULL, manual_reset, NULL) };
+    if (!timer.handle)
+        return Error::from_windows_error();
 
-    auto timer_data = make<EventLoopTimer>();
+    auto timer_data = TRY(adopt_nonnull_own_or_enomem(new (nothrow) EventLoopTimer));
     timer_data->type = CompletionType::Timer;
-    timer_data->timer.handle = timer;
+    timer_data->timer = move(timer);
     timer_data->owner = object.make_weak_ptr();
     timer_data->is_periodic = should_reload;
-    VERIFY(timer_data->timer.handle);
 
     NTSTATUS status = g_system.NtCreateWaitCompletionPacket(&timer_data->wait_packet.handle, GENERIC_READ | GENERIC_WRITE, NULL);
-    VERIFY(NT_SUCCESS(status));
+    if (!NT_SUCCESS(status))
+        return error_from_ntstatus(status);
 
     LARGE_INTEGER first_time = {};
     // Measured in 0.1μs intervals, negative means starting from now
     first_time.QuadPart = -10'000LL * milliseconds;
     BOOL succeeded = SetWaitableTimer(timer_data->timer.handle, &first_time, should_reload ? milliseconds : 0, NULL, NULL, FALSE);
-    VERIFY(succeeded);
-
-    status = g_system.NtAssociateWaitCompletionPacket(timer_data->wait_packet.handle, thread_data->iocp.handle, timer_data->timer.handle, timer_data.ptr(), NULL, 0, 0, NULL);
-    VERIFY(NT_SUCCESS(status));
+    if (!succeeded)
+        return Error::from_windows_error();
 
     auto timer_id = reinterpret_cast<intptr_t>(timer_data.ptr());
-    VERIFY(!timers.get(timer_id).has_value());
+    if (timers.get(timer_id).has_value())
+        return Error::from_errno(EEXIST);
+    status = g_system.NtAssociateWaitCompletionPacket(timer_data->wait_packet.handle, thread_data->iocp.handle, timer_data->timer.handle, timer_data.ptr(), NULL, 0, 0, NULL);
+    if (!NT_SUCCESS(status))
+        return error_from_ntstatus(status);
+    timer_data->wait_packet_associated = true;
+
     timers.set(timer_id, move(timer_data));
     return timer_id;
 }
 
 void EventLoopManagerWindows::unregister_timer(intptr_t timer_id)
 {
-    if (auto* thread_data = ThreadData::the()) {
-        auto maybe_timer = thread_data->timers.take(timer_id);
-        if (!maybe_timer.has_value())
-            return;
-        auto timer = move(maybe_timer.value());
-        NTSTATUS status = g_system.NtCancelWaitCompletionPacket(timer->wait_packet.handle, TRUE);
-        VERIFY(NT_SUCCESS(status));
-    }
+    auto result = try_unregister_timer(timer_id);
+    if (result.is_error())
+        dbgln("Windows timer cancellation is draining asynchronously: {}", result.error());
+}
+
+ErrorOr<void> EventLoopManagerWindows::try_unregister_timer(intptr_t timer_id)
+{
+    auto* thread_data = ThreadData::the();
+    if (!thread_data)
+        return Error::from_errno(ENOMEM);
+    if (thread_data->initialization_error.has_value())
+        return Error::copy(thread_data->initialization_error.value());
+
+    auto maybe_timer = thread_data->timers.take(timer_id);
+    if (!maybe_timer.has_value())
+        return {};
+    auto timer = move(maybe_timer.value());
+    if (!timer->wait_packet_associated)
+        return {};
+    NTSTATUS status = g_system.NtCancelWaitCompletionPacket(timer->wait_packet.handle, TRUE);
+    if (NT_SUCCESS(status))
+        return {};
+
+    CancelWaitableTimer(timer->timer.handle);
+    timer->cancel_pending = true;
+    thread_data->cancelled_timers.set(timer.ptr(), move(timer));
+    return error_from_ntstatus(status);
 }
 
 int EventLoopManagerWindows::register_signal([[maybe_unused]] int signal_number, [[maybe_unused]] Function<void(int)> handler)
