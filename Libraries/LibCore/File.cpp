@@ -70,7 +70,7 @@ ErrorOr<NonnullOwnPtr<File>> File::open_file_or_standard_stream(StringView filen
     case OpenMode::Write:
         return standard_output();
     default:
-        VERIFY_NOT_REACHED();
+        return Error::from_errno(EINVAL);
     }
 }
 
@@ -192,7 +192,7 @@ ErrorOr<size_t> File::seek(i64 offset, SeekMode mode)
         syscall_mode = SEEK_END;
         break;
     default:
-        VERIFY_NOT_REACHED();
+        return Error::from_errno(EINVAL);
     }
 
     size_t seek_result = TRY(System::lseek(m_fd, offset, syscall_mode));

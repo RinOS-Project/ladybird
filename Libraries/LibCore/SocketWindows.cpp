@@ -203,7 +203,7 @@ ErrorOr<int> Socket::create_fd(SocketDomain domain, SocketType type)
         socket_domain = AF_LOCAL;
         break;
     default:
-        VERIFY_NOT_REACHED();
+        return Error::from_errno(EINVAL);
     }
 
     int socket_type;
@@ -215,7 +215,7 @@ ErrorOr<int> Socket::create_fd(SocketDomain domain, SocketType type)
         socket_type = SOCK_DGRAM;
         break;
     default:
-        VERIFY_NOT_REACHED();
+        return Error::from_errno(EINVAL);
     }
 
     auto fd = TRY(System::socket(socket_domain, socket_type, 0));
@@ -234,7 +234,7 @@ ErrorOr<Vector<Variant<IPv4Address, IPv6Address>>> Socket::resolve_host(ByteStri
         socket_type = SOCK_DGRAM;
         break;
     default:
-        VERIFY_NOT_REACHED();
+        return Error::from_errno(EINVAL);
     }
 
     struct addrinfo hints = {};

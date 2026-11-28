@@ -240,15 +240,24 @@ void EventLoopImplementationWindows::wake()
 
 static int notifier_type_to_network_event(NotificationType type)
 {
-    switch (type) {
-    case NotificationType::Read:
-        return FD_READ | FD_CLOSE | FD_ACCEPT;
-    case NotificationType::Write:
-        return FD_WRITE;
-    default:
-        dbgln("This notification type is not implemented: {}", (int)type);
-        VERIFY_NOT_REACHED();
+    auto bits = static_cast<u8>(type);
+    auto supported_bits = static_cast<u8>(NotificationType::Read)
+        | static_cast<u8>(NotificationType::Write)
+        | static_cast<u8>(NotificationType::HangUp)
+        | static_cast<u8>(NotificationType::Error);
+    if ((bits & ~supported_bits) != 0) {
+        dbgln("Unsupported Windows notifier type mask: {}", bits);
+        return 0;
     }
+
+    int network_events = 0;
+    if (has_flag(type, NotificationType::Read))
+        network_events |= FD_READ | FD_CLOSE | FD_ACCEPT;
+    if (has_flag(type, NotificationType::Write))
+        network_events |= FD_WRITE;
+    if (has_flag(type, NotificationType::HangUp) || has_flag(type, NotificationType::Error))
+        network_events |= FD_CLOSE;
+    return network_events;
 }
 
 void EventLoopManagerWindows::register_notifier(Notifier& notifier)
