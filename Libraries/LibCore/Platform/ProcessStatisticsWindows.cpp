@@ -45,24 +45,9 @@ static void clear_process_sample(ProcessInfo& process)
     process.has_cpu_sample = false;
 }
 
-static void update_process_memory(ProcessInfo& process)
+static bool process_query_error_is_transient(DWORD error)
 {
-    if (process.pid <= 0)
-        return;
-
-    auto process_handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, static_cast<DWORD>(process.pid));
-    if (!process_handle)
-        return;
-
-    PROCESS_MEMORY_COUNTERS_EX counters { };
-    counters.cb = sizeof(counters);
-    auto const queried = K32GetProcessMemoryInfo(process_handle, reinterpret_cast<PPROCESS_MEMORY_COUNTERS>(&counters), sizeof(counters));
-    CloseHandle(process_handle);
-    if (!queried)
-        return;
-
-    process.memory_usage_bytes = static_cast<u64>(counters.WorkingSetSize);
-    process.memory_usage_available = true;
+    return error == ERROR_ACCESS_DENIED || error == ERROR_INVALID_PARAMETER;
 }
 
 ErrorOr<void> update_process_statistics(ProcessStatistics& statistics)
@@ -95,18 +80,19 @@ ErrorOr<void> update_process_statistics(ProcessStatistics& statistics)
         process.cpu_percent_available = false;
         process.memory_usage_available = false;
 
-        update_process_memory(process);
-
         if (process.pid <= 0) {
             clear_process_sample(process);
             continue;
         }
 
-        auto process_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(process.pid));
+        auto process_handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, static_cast<DWORD>(process.pid));
+        auto const can_read_memory = process_handle != nullptr;
+        if (!process_handle && GetLastError() == ERROR_ACCESS_DENIED)
+            process_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(process.pid));
         if (!process_handle) {
             auto const error = GetLastError();
             clear_process_sample(process);
-            if (error != ERROR_ACCESS_DENIED && error != ERROR_INVALID_PARAMETER)
+            if (!process_query_error_is_transient(error))
                 return Error::from_windows_error(error);
             continue;
         }
@@ -117,12 +103,23 @@ ErrorOr<void> update_process_statistics(ProcessStatistics& statistics)
         FILETIME process_user_time { };
         auto const queried = GetProcessTimes(process_handle, &creation_time, &exit_time, &process_kernel_time, &process_user_time);
         auto const query_error = queried ? ERROR_SUCCESS : GetLastError();
+        PROCESS_MEMORY_COUNTERS_EX memory_counters { };
+        bool memory_queried = false;
+        if (queried && can_read_memory) {
+            memory_counters.cb = sizeof(memory_counters);
+            memory_queried = K32GetProcessMemoryInfo(process_handle, reinterpret_cast<PPROCESS_MEMORY_COUNTERS>(&memory_counters), sizeof(memory_counters));
+        }
         CloseHandle(process_handle);
         if (!queried) {
             clear_process_sample(process);
-            if (query_error != ERROR_ACCESS_DENIED && query_error != ERROR_INVALID_PARAMETER)
+            if (!process_query_error_is_transient(query_error))
                 return Error::from_windows_error(query_error);
             continue;
+        }
+
+        if (memory_queried) {
+            process.memory_usage_bytes = static_cast<u64>(memory_counters.WorkingSetSize);
+            process.memory_usage_available = true;
         }
 
         auto const start_ticks = filetime_to_ticks(creation_time);
