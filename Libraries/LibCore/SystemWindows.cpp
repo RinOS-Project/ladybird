@@ -86,13 +86,28 @@ ErrorOr<off_t> lseek(int handle, off_t offset, int origin)
 ErrorOr<void> ftruncate(int handle, off_t length)
 {
     auto position = TRY(lseek(handle, 0, SEEK_CUR));
-    ScopeGuard restore_position = [&] { MUST(lseek(handle, position, SEEK_SET)); };
 
-    TRY(lseek(handle, length, SEEK_SET));
+    auto seek_result = lseek(handle, length, SEEK_SET);
+    if (seek_result.is_error()) {
+        auto error = seek_result.release_error();
+        auto restore_result = lseek(handle, position, SEEK_SET);
+        if (restore_result.is_error())
+            dbgln("ftruncate: failed to restore file position after seek error: {}", restore_result.error());
+        return error;
+    }
 
-    if (!SetEndOfFile(to_handle(handle)))
-        return Error::from_windows_error();
-    return {};
+    if (!SetEndOfFile(to_handle(handle))) {
+        auto error = Error::from_windows_error();
+        auto restore_result = lseek(handle, position, SEEK_SET);
+        if (restore_result.is_error())
+            dbgln("ftruncate: failed to restore file position after truncation error: {}", restore_result.error());
+        return error;
+    }
+
+    auto restore_result = lseek(handle, position, SEEK_SET);
+    if (restore_result.is_error())
+        return restore_result.release_error();
+    return { };
 }
 
 ErrorOr<struct stat> fstat(int handle)
@@ -386,7 +401,8 @@ ErrorOr<struct stat> fstatat(int directory_fd, StringView path, int flags)
 ErrorOr<void*> mmap(void* address, size_t size, int protection, int flags, int file_handle, off_t offset, size_t alignment, StringView)
 {
     // custom alignment is not supported
-    VERIFY(!alignment);
+    if (alignment)
+        return Error::from_syscall("mmap"sv, ENOTSUP);
     int fd = _open_osfhandle(TRY(dup(file_handle)), 0);
     ScopeGuard guard = [&] { _close(fd); };
     void* ptr = ::mmap(address, size, protection, flags, fd, offset);
