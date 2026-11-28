@@ -14,6 +14,8 @@
 #include <AK/Array.h>
 #include <AK/ByteString.h>
 #include <AK/ScopeGuard.h>
+#include <AK/Utf16String.h>
+#include <AK/Vector.h>
 #include <LibCore/Process.h>
 #include <LibCore/SocketAddress.h>
 #include <LibCore/System.h>
@@ -31,6 +33,10 @@ ErrorOr<int> open(StringView path, int options, mode_t mode)
 {
     if (options & nonblocking_open_flag)
         return Error::from_syscall("open"sv, ENOTSUP);
+#ifdef O_NONBLOCK
+    if (options & O_NONBLOCK)
+        return Error::from_syscall("open"sv, ENOTSUP);
+#endif
 
     ByteString str = path;
     int fd = _open(str.characters(), options | O_BINARY | _O_OBTAIN_DIR, mode);
@@ -190,28 +196,191 @@ static bool is_absolute_windows_path(StringView path)
     return is_drive_letter && (path[2] == '/' || path[2] == '\\');
 }
 
+static ErrorOr<Vector<char16_t>> windows_path_as_utf16(StringView path, StringView syscall_name)
+{
+    auto utf16_path = Utf16String::try_from_utf8(path);
+    if (utf16_path.is_error())
+        return utf16_path.release_error();
+
+    auto view = utf16_path.value().utf16_view();
+    if (view.length_in_code_units() > USHRT_MAX / sizeof(char16_t))
+        return Error::from_syscall(syscall_name, ENAMETOOLONG);
+
+    Vector<char16_t> buffer;
+    TRY(buffer.try_ensure_capacity(view.length_in_code_units() + 1));
+    for (size_t index = 0; index < view.length_in_code_units(); ++index) {
+        auto character = view.code_unit_at(index);
+        TRY(buffer.try_append(character == u'/' ? u'\\' : character));
+    }
+    TRY(buffer.try_append(u'\0'));
+    return buffer;
+}
+
+static ErrorOr<HANDLE> open_nt_path_relative_to_handle(StringView syscall_name, HANDLE directory_handle, StringView path,
+    ACCESS_MASK desired_access, ULONG create_options, ULONG create_disposition, bool inheritable)
+{
+    if (path.is_empty())
+        return Error::from_syscall(syscall_name, ENOENT);
+    if (path.contains('\0'))
+        return Error::from_syscall(syscall_name, EINVAL);
+
+    auto path_buffer = TRY(windows_path_as_utf16(path, syscall_name));
+    auto path_length = path_buffer.size() - 1;
+    // A drive-relative path or an NTFS alternate stream would escape the
+    // ordinary POSIX filename model. Do not reinterpret it as a dirfd lookup.
+    for (size_t index = 0; index < path_length; ++index) {
+        if (path_buffer[index] == u':')
+            return Error::from_syscall(syscall_name, EINVAL);
+    }
+
+    UNICODE_STRING object_name = { };
+    object_name.Length = static_cast<USHORT>(path_length * sizeof(char16_t));
+    object_name.MaximumLength = object_name.Length;
+    object_name.Buffer = reinterpret_cast<PWSTR>(path_buffer.data());
+
+    OBJECT_ATTRIBUTES object_attributes = { };
+    object_attributes.Length = sizeof(object_attributes);
+    object_attributes.RootDirectory = directory_handle;
+    object_attributes.ObjectName = &object_name;
+    object_attributes.Attributes = OBJ_CASE_INSENSITIVE;
+    if (inheritable)
+        object_attributes.Attributes |= OBJ_INHERIT;
+
+    using NtCreateFileFunction = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+    auto ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll)
+        return Error::from_windows_error();
+    AK_IGNORE_DIAGNOSTIC("-Wcast-function-type-mismatch",
+        auto nt_create_file = reinterpret_cast<NtCreateFileFunction>(GetProcAddress(ntdll, "NtCreateFile"));
+        if (!nt_create_file) return Error::from_windows_error(ERROR_PROC_NOT_FOUND);
+
+        IO_STATUS_BLOCK io_status = { };
+        HANDLE file_handle = INVALID_HANDLE_VALUE;
+        auto status = nt_create_file(&file_handle, desired_access, &object_attributes, &io_status, nullptr, FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, create_disposition, create_options, nullptr, 0);
+        if (status < 0) return Error::from_windows_error(RtlNtStatusToDosError(status));
+        return file_handle;)
+}
+
+static ErrorOr<HANDLE> open_path_for_stat(StringView path, bool nofollow)
+{
+    if (path.is_empty())
+        return Error::from_syscall("fstatat"sv, ENOENT);
+
+    auto path_buffer = TRY(windows_path_as_utf16(path, "fstatat"sv));
+    auto flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if (nofollow)
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+
+    auto file_handle = CreateFileW(reinterpret_cast<LPCWSTR>(path_buffer.data()), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, flags, nullptr);
+    if (file_handle == INVALID_HANDLE_VALUE)
+        return Error::from_windows_error();
+    return file_handle;
+}
+
+static ErrorOr<struct stat> stat_from_handle(HANDLE file_handle, bool identify_symlink)
+{
+    auto result = TRY(fstat(to_fd(file_handle)));
+    if (!identify_symlink)
+        return result;
+
+    FILE_ATTRIBUTE_TAG_INFO tag_info = { };
+    if (!GetFileInformationByHandleEx(file_handle, FileAttributeTagInfo, &tag_info, sizeof(tag_info)))
+        return Error::from_windows_error();
+
+    if ((tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+        && (tag_info.ReparseTag == IO_REPARSE_TAG_SYMLINK || tag_info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT))
+        result.st_mode = (result.st_mode & ~S_IFMT) | S_IFLNK;
+    return result;
+}
+
 ErrorOr<int> openat(int directory_fd, StringView path, int options, mode_t mode)
 {
     if (path.is_null())
         return Error::from_syscall("openat"sv, EFAULT);
     if (options & nonblocking_open_flag)
         return Error::from_syscall("openat"sv, ENOTSUP);
-    if (directory_fd != AT_FDCWD && !is_absolute_windows_path(path))
+    if (path.contains('\0'))
+        return Error::from_syscall("openat"sv, EINVAL);
+    if (directory_fd == AT_FDCWD || is_absolute_windows_path(path))
+        return open(path, options, mode);
+
+    int supported_options = O_ACCMODE | O_CREAT | O_TRUNC | O_EXCL | O_APPEND | O_CLOEXEC;
+#ifdef O_BINARY
+    supported_options |= O_BINARY;
+#endif
+#ifdef O_TEXT
+    supported_options |= O_TEXT;
+#endif
+#ifdef O_DIRECTORY
+    supported_options |= O_DIRECTORY;
+#endif
+#ifdef O_NONBLOCK
+    if (options & O_NONBLOCK)
+        return Error::from_syscall("openat"sv, ENOTSUP);
+#endif
+    if (options & ~supported_options)
         return Error::from_syscall("openat"sv, ENOTSUP);
 
-    return open(path, options, mode);
+    ACCESS_MASK desired_access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    switch (options & O_ACCMODE) {
+    case O_RDONLY:
+        desired_access |= FILE_READ_DATA;
+        break;
+    case O_WRONLY:
+        desired_access |= (options & O_APPEND) && !(options & O_TRUNC) ? FILE_APPEND_DATA : FILE_WRITE_DATA;
+        break;
+    case O_RDWR:
+        desired_access |= FILE_READ_DATA;
+        desired_access |= (options & O_APPEND) && !(options & O_TRUNC) ? FILE_APPEND_DATA : FILE_WRITE_DATA;
+        break;
+    default:
+        return Error::from_syscall("openat"sv, EINVAL);
+    }
+    if ((options & O_APPEND) && (options & O_TRUNC))
+        desired_access |= FILE_APPEND_DATA;
+
+    ULONG create_disposition = FILE_OPEN;
+    if ((options & O_CREAT) && (options & O_EXCL))
+        create_disposition = FILE_CREATE;
+    else if ((options & O_CREAT) && (options & O_TRUNC))
+        create_disposition = FILE_OVERWRITE_IF;
+    else if (options & O_CREAT)
+        create_disposition = FILE_OPEN_IF;
+    else if (options & O_TRUNC)
+        create_disposition = FILE_OVERWRITE;
+
+    ULONG create_options = FILE_SYNCHRONOUS_IO_NONALERT;
+#ifdef O_DIRECTORY
+    if (options & O_DIRECTORY)
+        create_options |= FILE_DIRECTORY_FILE;
+#endif
+    auto file_handle = TRY(open_nt_path_relative_to_handle("openat"sv, to_handle(directory_fd), path, desired_access, create_options, create_disposition, !(options & O_CLOEXEC)));
+    return to_fd(file_handle);
 }
 
 ErrorOr<struct stat> fstatat(int directory_fd, StringView path, int flags)
 {
     if (path.is_null())
         return Error::from_syscall("fstatat"sv, EFAULT);
-    if (directory_fd != AT_FDCWD && !is_absolute_windows_path(path))
+    if (flags & ~AT_SYMLINK_NOFOLLOW)
         return Error::from_syscall("fstatat"sv, ENOTSUP);
-    if (flags != 0)
-        return Error::from_syscall("fstatat"sv, ENOTSUP);
+    if (path.contains('\0'))
+        return Error::from_syscall("fstatat"sv, EINVAL);
 
-    return stat(path);
+    bool nofollow = flags & AT_SYMLINK_NOFOLLOW;
+    HANDLE file_handle = INVALID_HANDLE_VALUE;
+    if (directory_fd != AT_FDCWD && !is_absolute_windows_path(path)) {
+        auto create_options = nofollow ? FILE_OPEN_REPARSE_POINT : 0;
+        file_handle = TRY(open_nt_path_relative_to_handle("fstatat"sv, to_handle(directory_fd), path, FILE_READ_ATTRIBUTES,
+            create_options, FILE_OPEN, false));
+    } else {
+        file_handle = TRY(open_path_for_stat(path, nofollow));
+    }
+
+    ScopeGuard close_handle = [&] { CloseHandle(file_handle); };
+    return stat_from_handle(file_handle, nofollow);
 }
 
 ErrorOr<void*> mmap(void* address, size_t size, int protection, int flags, int file_handle, off_t offset, size_t alignment, StringView)

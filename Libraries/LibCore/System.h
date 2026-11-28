@@ -35,12 +35,24 @@
 #    ifndef AT_FDCWD
 #        define AT_FDCWD (-100)
 #    endif
+#    ifndef AT_SYMLINK_NOFOLLOW
+#        define AT_SYMLINK_NOFOLLOW 0x100
+#    endif
+#    ifndef O_ACCMODE
+#        define O_ACCMODE 0x3
+#    endif
 #    define O_CLOEXEC O_NOINHERIT
 #    define STDIN_FILENO to_fd(reinterpret_cast<void*>(_get_osfhandle(_fileno(stdin))))
 #    define STDOUT_FILENO to_fd(reinterpret_cast<void*>(_get_osfhandle(_fileno(stdout))))
 #    define STDERR_FILENO to_fd(reinterpret_cast<void*>(_get_osfhandle(_fileno(stderr))))
 #    define S_ISDIR(mode) (((mode) & S_IFMT) == S_IFDIR)
 #    define S_ISREG(mode) (((mode) & S_IFMT) == S_IFREG)
+#    ifndef S_IFLNK
+#        define S_IFLNK 0120000
+#    endif
+#    ifndef S_ISLNK
+#        define S_ISLNK(mode) (((mode) & S_IFMT) == S_IFLNK)
+#    endif
 
 using sighandler_t = void (*)(int);
 using socklen_t = int;
