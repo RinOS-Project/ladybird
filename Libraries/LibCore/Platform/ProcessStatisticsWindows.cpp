@@ -33,12 +33,17 @@ static u64 filetime_to_ticks(FILETIME const& time)
     return (static_cast<u64>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
 }
 
-static void clear_process_sample(ProcessInfo& process)
+static void clear_published_process_values(ProcessInfo& process)
 {
     process.cpu_percent = 0.0f;
     process.memory_usage_bytes = 0;
     process.cpu_percent_available = false;
     process.memory_usage_available = false;
+}
+
+static void clear_process_sample(ProcessInfo& process)
+{
+    clear_published_process_values(process);
     process.time_spent_in_process = 0;
     process.process_start_time_ticks = 0;
     process.has_process_identity = false;
@@ -52,6 +57,9 @@ static bool process_query_error_is_transient(DWORD error)
 
 ErrorOr<void> update_process_statistics(ProcessStatistics& statistics)
 {
+    for (auto& process : statistics.processes)
+        clear_published_process_values(*process);
+
     FILETIME idle_time { };
     FILETIME kernel_time { };
     FILETIME user_time { };
@@ -75,11 +83,6 @@ ErrorOr<void> update_process_statistics(ProcessStatistics& statistics)
 
     for (auto& process_owner : statistics.processes) {
         auto& process = *process_owner;
-        process.cpu_percent = 0.0f;
-        process.memory_usage_bytes = 0;
-        process.cpu_percent_available = false;
-        process.memory_usage_available = false;
-
         if (process.pid <= 0) {
             clear_process_sample(process);
             continue;
