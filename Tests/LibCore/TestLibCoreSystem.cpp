@@ -6,15 +6,39 @@
 
 #include <AK/ByteString.h>
 #include <AK/ScopeGuard.h>
+#include <AK/Utf16String.h>
+#include <AK/Vector.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
 #include <LibTest/TestCase.h>
 #include <fcntl.h>
 
+#if !defined(AK_OS_WINDOWS)
+#    include <unistd.h>
+#endif
+
+#include <AK/Windows.h>
+
+#if defined(AK_OS_WINDOWS)
+static ErrorOr<Vector<wchar_t>> utf8_path_as_wide(StringView path)
+{
+    auto utf16_path = TRY(Utf16String::try_from_utf8(path));
+    auto utf16_view = utf16_path.utf16_view();
+
+    Vector<wchar_t> wide_path;
+    TRY(wide_path.try_ensure_capacity(utf16_view.length_in_code_units() + 1));
+    for (size_t index = 0; index < utf16_view.length_in_code_units(); ++index)
+        TRY(wide_path.try_append(static_cast<wchar_t>(utf16_view.code_unit_at(index))));
+    TRY(wide_path.try_append(L'\0'));
+    return wide_path;
+}
+#endif
+
 TEST_CASE(system_openat_directory_handle)
 {
     auto directory_path = ByteString::formatted("{}/libcore-openat-{}", Core::StandardPaths::tempfile_directory(), Core::System::getpid());
     auto file_path = ByteString::formatted("{}/payload", directory_path);
+    auto symlink_path = ByteString::formatted("{}/payload-link", directory_path);
 
     auto mkdir_result = Core::System::mkdir(directory_path, 0700);
     if (mkdir_result.is_error()) {
@@ -30,6 +54,7 @@ TEST_CASE(system_openat_directory_handle)
             (void)Core::System::close(file_fd);
         if (directory_fd >= 0)
             (void)Core::System::close(directory_fd);
+        (void)Core::System::unlink(symlink_path);
         (void)Core::System::unlink(file_path);
         (void)Core::System::rmdir(directory_path);
     };
@@ -65,6 +90,28 @@ TEST_CASE(system_openat_directory_handle)
 
     auto truncated_stat = TRY_OR_FAIL(Core::System::fstatat(directory_fd, "payload"sv, 0));
     EXPECT_EQ(truncated_stat.st_size, static_cast<off_t>(1));
+
+    bool symlink_created = false;
+#if defined(AK_OS_WINDOWS)
+    auto wide_link_path = TRY_OR_FAIL(utf8_path_as_wide(symlink_path));
+    auto wide_link_target = TRY_OR_FAIL(utf8_path_as_wide("payload"sv));
+    symlink_created = CreateSymbolicLinkW(wide_link_path.data(), wide_link_target.data(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE);
+    if (!symlink_created)
+        warnln("Skipping symlink stat checks because CreateSymbolicLinkW failed: {}", GetLastError());
+#else
+    symlink_created = ::symlink("payload", symlink_path.characters()) == 0;
+    if (!symlink_created)
+        warnln("Skipping symlink stat checks because symlink() failed: {}", strerror(errno));
+#endif
+    if (symlink_created) {
+        auto symlink_stat = Core::System::fstatat(directory_fd, "payload-link"sv, AT_SYMLINK_NOFOLLOW);
+        EXPECT(!symlink_stat.is_error());
+        if (!symlink_stat.is_error())
+            EXPECT(S_ISLNK(symlink_stat.release_value().st_mode));
+
+        auto followed_symlink_stat = TRY_OR_FAIL(Core::System::fstatat(directory_fd, "payload-link"sv, 0));
+        EXPECT_EQ(followed_symlink_stat.st_size, static_cast<off_t>(1));
+    }
 
     auto absolute_fd = Core::System::openat(directory_fd, file_path, O_RDONLY | O_CLOEXEC);
     EXPECT(!absolute_fd.is_error());
