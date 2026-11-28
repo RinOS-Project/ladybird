@@ -16,6 +16,16 @@
 #include <LibCore/System.h>
 #include <stdlib.h>
 
+#if defined(AK_OS_WINDOWS)
+#    include <AK/ScopeGuard.h>
+#    include <AK/Utf16View.h>
+#    define NOMINMAX
+#    define WIN32_LEAN_AND_MEAN
+#    include <AK/Windows.h>
+#    include <shlobj.h>
+#    include <windows.h>
+#endif
+
 #if !defined(AK_OS_WINDOWS)
 #    include <pwd.h>
 #    include <unistd.h>
@@ -27,7 +37,7 @@ static Optional<StringView> get_environment_if_not_empty(StringView name)
 {
     auto maybe_value = Core::Environment::get(name);
     if (maybe_value.has_value() && maybe_value->trim_whitespace().is_empty())
-        return {};
+        return { };
     return maybe_value;
 }
 
@@ -199,15 +209,32 @@ ByteString StandardPaths::user_data_directory()
 Vector<ByteString> StandardPaths::system_data_directories()
 {
 #ifdef AK_OS_WINDOWS
-    dbgln("Core::StandardPaths::system_data_directories() is not implemented");
-    VERIFY_NOT_REACHED();
-#endif
-    auto data_directories = get_environment_if_not_empty("XDG_DATA_DIRS"sv).value_or("/usr/local/share:/usr/share"sv);
     Vector<ByteString> paths;
+    PWSTR program_data_path = nullptr;
+    auto const result = SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DEFAULT, nullptr, &program_data_path);
+    if (FAILED(result)) {
+        dbgln("Failed to resolve the Windows ProgramData directory: {}", Error::from_windows_error(HRESULT_CODE(result)));
+        return paths;
+    }
+
+    ScopeGuard free_program_data_path = [&] { CoTaskMemFree(program_data_path); };
+    auto const path_length = static_cast<size_t>(lstrlenW(program_data_path));
+    auto utf8_path = Utf16View { reinterpret_cast<char16_t const*>(program_data_path), path_length }.to_utf8();
+    if (utf8_path.is_error()) {
+        dbgln("Failed to convert the Windows ProgramData directory to UTF-8");
+        return paths;
+    }
+
+    paths.append(LexicalPath::canonicalized_path(utf8_path.release_value().to_byte_string()));
+    return paths;
+#else
+    Vector<ByteString> paths;
+    auto data_directories = get_environment_if_not_empty("XDG_DATA_DIRS"sv).value_or("/usr/local/share:/usr/share"sv);
     data_directories.for_each_split_view(':', SplitBehavior::Nothing, [&paths](auto data_directory) {
         paths.append(LexicalPath::canonicalized_path(data_directory));
     });
     return paths;
+#endif
 }
 
 ErrorOr<ByteString> StandardPaths::runtime_directory()

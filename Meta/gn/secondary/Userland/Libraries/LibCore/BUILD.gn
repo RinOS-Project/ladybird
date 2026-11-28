@@ -30,6 +30,10 @@ shared_library("minimal") {
   ]
 
   deps = [ "//AK" ]
+
+  if (current_os == "win") {
+    libs = [ "ole32.lib", "shell32.lib" ]
+  }
 }
 
 source_set("sources") {
