@@ -174,13 +174,29 @@ ErrorOr<void> mkdir(StringView path, mode_t)
     return {};
 }
 
+static bool is_absolute_windows_path(StringView path)
+{
+    if (path.is_empty())
+        return false;
+
+    if (path[0] == '/' || path[0] == '\\')
+        return true;
+
+    if (path.length() < 3 || path[1] != ':')
+        return false;
+
+    auto drive = path[0];
+    bool is_drive_letter = (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z');
+    return is_drive_letter && (path[2] == '/' || path[2] == '\\');
+}
+
 ErrorOr<int> openat(int directory_fd, StringView path, int options, mode_t mode)
 {
     if (path.is_null())
         return Error::from_syscall("openat"sv, EFAULT);
     if (options & nonblocking_open_flag)
         return Error::from_syscall("openat"sv, ENOTSUP);
-    if (directory_fd != AT_FDCWD)
+    if (directory_fd != AT_FDCWD && !is_absolute_windows_path(path))
         return Error::from_syscall("openat"sv, ENOTSUP);
 
     return open(path, options, mode);
@@ -190,7 +206,7 @@ ErrorOr<struct stat> fstatat(int directory_fd, StringView path, int flags)
 {
     if (path.is_null())
         return Error::from_syscall("fstatat"sv, EFAULT);
-    if (directory_fd != AT_FDCWD)
+    if (directory_fd != AT_FDCWD && !is_absolute_windows_path(path))
         return Error::from_syscall("fstatat"sv, ENOTSUP);
     if (flags != 0)
         return Error::from_syscall("fstatat"sv, ENOTSUP);
