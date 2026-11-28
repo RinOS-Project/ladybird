@@ -212,7 +212,11 @@ void RequestClient::request_started(u64 request_id, IPC::File response_file)
     }
 
     auto response_fd = response_file.take_fd();
-    request.value()->set_request_fd({}, response_fd);
+    auto setup_result = request.value()->set_request_fd({}, response_fd);
+    if (setup_result.is_error()) {
+        dbgln("RequestClient failed to set up response stream {}: {}", request_id, setup_result.error());
+        request.value()->did_finish({}, 0, {}, NetworkError::Unknown);
+    }
 }
 
 Messages::RequestClient::RequestBodyChunkResponse RequestClient::request_body_chunk(u64 request_id, u32 maximum_bytes)

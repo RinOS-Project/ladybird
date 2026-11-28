@@ -409,6 +409,7 @@ try_select_again:
 
 #ifdef AK_OS_ANDROID
             // FIXME: Make the check work under Android, perhaps use ALooper.
+            notifier.m_activation_type |= notifier.type();
             ThreadEventQueue::current().post_event(notifier, Core::Event::Type::NotifierActivation);
 #else
             auto revents = thread_data.poll_fds[i].revents;
@@ -425,8 +426,10 @@ try_select_again:
 
             type &= notifier.type();
 
-            if (type != NotificationType::None)
+            if (type != NotificationType::None) {
+                notifier.m_activation_type |= type;
                 ThreadEventQueue::current().post_event(&notifier, Core::Event::Type::NotifierActivation);
+            }
 #endif
         }
     }

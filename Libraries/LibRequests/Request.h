@@ -93,7 +93,7 @@ public:
     void did_request_certificates(Badge<RequestClient>);
 
     RefPtr<Core::Notifier>& write_notifier(Badge<RequestClient>) { return m_write_notifier; }
-    void set_request_fd(Badge<RequestClient>, int fd);
+    ErrorOr<void> set_request_fd(Badge<RequestClient>, int fd);
 
 private:
     Request(RequestClient&, u64 request_id);
@@ -104,6 +104,7 @@ private:
     u64 m_request_id { 0 };
     RefPtr<Core::Notifier> m_write_notifier;
     int m_fd { -1 };
+    bool m_was_stopped { false };
 
     enum class Mode {
         Buffered,
@@ -130,6 +131,7 @@ private:
 
         OwnPtr<ReadStream> read_stream;
         RefPtr<Core::Notifier> read_notifier;
+        Function<void()> on_read_available;
         u32 total_size { 0 };
         Optional<NetworkError> network_error;
         bool request_done { false };

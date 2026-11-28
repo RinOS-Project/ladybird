@@ -5,6 +5,7 @@
  */
 
 #include <LibCore/File.h>
+#include <LibCore/System.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
 
@@ -27,8 +28,8 @@ ErrorOr<NonnullOwnPtr<ReadStream>> ReadStream::create(int reader_fd)
     return adopt_own(*new ReadStream(move(local_socket), notifier.release_nonnull()));
 #else
     auto file = TRY(Core::File::adopt_fd(reader_fd, Core::File::OpenMode::Read));
-    auto notifier = Core::Notifier::construct(reader_fd, Core::Notifier::Type::Read);
-    return adopt_own(*new ReadStream(move(file), move(notifier)));
+    auto notifier = TRY(Core::Notifier::try_create(reader_fd, Core::Notifier::Type::Read));
+    return adopt_own(*new ReadStream(move(file), notifier.release_value()));
 #endif
 }
 
@@ -40,10 +41,17 @@ Request::Request(RequestClient& client, u64 request_id)
 
 bool Request::stop()
 {
+    m_was_stopped = true;
     on_headers_received = nullptr;
     on_finish = nullptr;
     on_certificate_requested = nullptr;
 
+    if (!m_internal_stream_data && m_fd >= 0) {
+        auto close_result = Core::System::close(m_fd);
+        if (close_result.is_error())
+            dbgln("Request failed to close a response descriptor after stop: {}", close_result.error());
+    }
+    m_fd = -1;
     m_internal_buffered_data = nullptr;
     m_internal_stream_data = nullptr;
     m_mode = Mode::Unknown;
@@ -51,22 +59,44 @@ bool Request::stop()
     return m_client->stop_request({}, *this);
 }
 
-void Request::set_request_fd(Badge<Requests::RequestClient>, int fd)
+ErrorOr<void> Request::set_request_fd(Badge<Requests::RequestClient>, int fd)
 {
-    // If the request was stopped while this IPC was in-flight, just bail.
-    if (!m_internal_stream_data)
-        return;
+    // The descriptor can arrive before the user configures its response
+    // callbacks. Keep it until the stream is set up; if the request was
+    // already stopped, release the IPC-owned descriptor immediately.
+    if (!m_internal_stream_data) {
+        if (m_was_stopped) {
+            auto close_result = Core::System::close(fd);
+            if (close_result.is_error())
+                dbgln("Request failed to close a response descriptor after stop: {}", close_result.error());
+            return {};
+        }
+        m_fd = fd;
+        return {};
+    }
 
     VERIFY(m_fd == -1);
     m_fd = fd;
 
-    auto read_stream = MUST(ReadStream::create(fd));
+    auto read_stream_result = ReadStream::create(fd);
+    if (read_stream_result.is_error()) {
+        m_fd = -1;
+        return read_stream_result.release_error();
+    }
+    auto read_stream = read_stream_result.release_value();
     auto notifier = read_stream->notifier();
-    notifier->on_activation = move(m_internal_stream_data->read_notifier->on_activation);
-    if (m_internal_stream_data->receiving_paused)
-        notifier->set_enabled(false);
+    if (m_internal_stream_data->receiving_paused) {
+        auto disable_result = notifier->try_set_enabled(false);
+        if (disable_result.is_error()) {
+            m_fd = -1;
+            return disable_result.release_error();
+        }
+    }
+    notifier->on_activation = move(m_internal_stream_data->on_read_available);
+    m_fd = fd;
     m_internal_stream_data->read_notifier = notifier;
     m_internal_stream_data->read_stream = move(read_stream);
+    return {};
 }
 
 void Request::set_buffered_request_finished_callback(BufferedRequestFinished on_buffered_request_finished)
@@ -146,9 +176,14 @@ bool Request::pause_receiving()
     if (m_mode != Mode::Unbuffered || !m_internal_stream_data ||
         m_internal_stream_data->receiving_paused)
         return false;
+    if (m_internal_stream_data->read_notifier) {
+        auto result = m_internal_stream_data->read_notifier->try_set_enabled(false);
+        if (result.is_error()) {
+            dbgln("Request failed to pause its response stream: {}", result.error());
+            return false;
+        }
+    }
     m_internal_stream_data->receiving_paused = true;
-    if (m_internal_stream_data->read_notifier)
-        m_internal_stream_data->read_notifier->set_enabled(false);
     return true;
 }
 
@@ -157,9 +192,14 @@ bool Request::resume_receiving()
     if (m_mode != Mode::Unbuffered || !m_internal_stream_data ||
         !m_internal_stream_data->receiving_paused)
         return false;
+    if (m_internal_stream_data->read_notifier) {
+        auto result = m_internal_stream_data->read_notifier->try_set_enabled(true);
+        if (result.is_error()) {
+            dbgln("Request failed to resume its response stream: {}", result.error());
+            return false;
+        }
+    }
     m_internal_stream_data->receiving_paused = false;
-    if (m_internal_stream_data->read_notifier)
-        m_internal_stream_data->read_notifier->set_enabled(true);
     return true;
 }
 
@@ -210,9 +250,6 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
     VERIFY(!m_internal_stream_data);
 
     m_internal_stream_data = make<InternalStreamData>();
-    m_internal_stream_data->read_notifier = Core::Notifier::construct(fd(), Core::Notifier::Type::Read);
-    if (fd() != -1)
-        m_internal_stream_data->read_stream = MUST(ReadStream::create(fd()));
 
     auto user_on_finish = move(on_finish);
     on_finish = [this](auto total_size, auto const& timing_info, auto network_error) {
@@ -238,7 +275,7 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
         }
     };
 
-    m_internal_stream_data->read_notifier->on_activation = [this, on_data_available = move(on_data_available)]() {
+    m_internal_stream_data->on_read_available = [this, on_data_available = move(on_data_available)]() {
         static constexpr size_t buffer_size = 256 * KiB;
         static char buffer[buffer_size];
 
@@ -248,7 +285,16 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
 
         do {
             auto result = m_internal_stream_data->read_stream->read_some({ buffer, buffer_size });
-            if (result.is_error() && (!result.error().is_errno() || (result.error().is_errno() && result.error().code() != EINTR)))
+            if (result.is_error() && (!result.error().is_errno() || (result.error().code() != EINTR && result.error().code() != EAGAIN && result.error().code() != EWOULDBLOCK))) {
+                dbgln("Request failed while reading its response stream: {}", result.error());
+                m_internal_stream_data->network_error = NetworkError::Unknown;
+                m_internal_stream_data->request_done = true;
+                m_internal_stream_data->read_notifier->close();
+                m_internal_stream_data->read_stream = nullptr;
+                m_fd = -1;
+                break;
+            }
+            if (result.is_error() && result.error().code() != EINTR)
                 break;
             if (result.is_error())
                 continue;
@@ -269,12 +315,40 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
         if (!m_internal_stream_data)
             return;
 
-        if (m_internal_stream_data->read_stream->is_eof())
+        if (m_internal_stream_data->read_stream && m_internal_stream_data->read_stream->is_eof())
             m_internal_stream_data->read_notifier->close();
 
         if (m_internal_stream_data->request_done)
             m_internal_stream_data->on_finish();
     };
+
+    if (fd() != -1) {
+        auto read_stream_result = ReadStream::create(fd());
+        if (read_stream_result.is_error()) {
+            dbgln("Request failed to set up its response stream: {}", read_stream_result.error());
+            m_fd = -1;
+            m_internal_stream_data->network_error = NetworkError::Unknown;
+            m_internal_stream_data->request_done = true;
+            m_internal_stream_data->on_finish();
+            return;
+        }
+        auto read_stream = read_stream_result.release_value();
+        auto notifier = read_stream->notifier();
+        if (m_internal_stream_data->receiving_paused) {
+            auto disable_result = notifier->try_set_enabled(false);
+            if (disable_result.is_error()) {
+                dbgln("Request failed to pause its response stream: {}", disable_result.error());
+                m_fd = -1;
+                m_internal_stream_data->network_error = NetworkError::Unknown;
+                m_internal_stream_data->request_done = true;
+                m_internal_stream_data->on_finish();
+                return;
+            }
+        }
+        notifier->on_activation = move(m_internal_stream_data->on_read_available);
+        m_internal_stream_data->read_notifier = notifier;
+        m_internal_stream_data->read_stream = move(read_stream);
+    }
 }
 
 Request::InternalBufferedData::InternalBufferedData()

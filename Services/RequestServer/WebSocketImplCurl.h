@@ -49,7 +49,6 @@ private:
     CURL* m_easy_handle { nullptr };
     CurlTransferContext m_curl_transfer_context { CurlTransferContext::Kind::WebSocket, nullptr };
     RefPtr<Core::Notifier> m_read_notifier;
-    RefPtr<Core::Notifier> m_error_notifier;
     Vector<curl_slist*> m_curl_string_lists;
     Optional<ByteBuffer> m_curl_ca_info_blob;
     AllocatingMemoryStream m_read_buffer;

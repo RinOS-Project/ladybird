@@ -667,35 +667,96 @@ int ConnectionFromClient::on_socket_callback(CURL*, int sockfd, int what, void* 
         return 0;
     }
 
-    if (what & CURL_POLL_IN) {
-        client->m_read_notifiers.ensure(sockfd, [client, sockfd, multi = client->m_curl_multi] {
-            auto notifier = Core::Notifier::construct(sockfd, Core::NotificationType::Read);
-            notifier->on_activation = [client, sockfd, multi] {
-                auto result = curl_multi_socket_action(multi, sockfd, CURL_CSELECT_IN, nullptr);
-                VERIFY(result == CURLM_OK);
-
-                client->check_active_requests();
-            };
-
-            notifier->set_enabled(true);
-            return notifier;
-        });
+    if (what == CURL_POLL_NONE) {
+        auto* read_entry = client->m_read_notifiers.get(sockfd);
+        auto* write_entry = client->m_write_notifiers.get(sockfd);
+        auto* notifier = read_entry ? &read_entry->value : (write_entry ? &write_entry->value : nullptr);
+        if (!notifier)
+            return 0;
+        auto result = (*notifier)->try_set_enabled(false);
+        if (result.is_error()) {
+            dbgln("RequestServer failed to disable CURL notifier for socket {}: {}", sockfd, result.error());
+            client->m_read_notifiers.remove(sockfd);
+            client->m_write_notifiers.remove(sockfd);
+            return CURLM_INTERNAL_ERROR;
+        }
+        return 0;
     }
 
-    if (what & CURL_POLL_OUT) {
-        client->m_write_notifiers.ensure(sockfd, [client, sockfd, multi = client->m_curl_multi] {
-            auto notifier = Core::Notifier::construct(sockfd, Core::NotificationType::Write);
-            notifier->on_activation = [client, sockfd, multi] {
-                auto result = curl_multi_socket_action(multi, sockfd, CURL_CSELECT_OUT, nullptr);
-                VERIFY(result == CURLM_OK);
+    Core::NotificationType notifier_type = Core::NotificationType::Error | Core::NotificationType::HangUp;
+    if (what & CURL_POLL_IN)
+        notifier_type |= Core::NotificationType::Read;
+    if (what & CURL_POLL_OUT)
+        notifier_type |= Core::NotificationType::Write;
+    if (notifier_type == Core::NotificationType::None)
+        return CURLM_INTERNAL_ERROR;
 
-                client->check_active_requests();
-            };
+    Optional<NonnullRefPtr<Core::Notifier>> notifier;
+    if (auto* read_entry = client->m_read_notifiers.get(sockfd))
+        notifier = read_entry->value;
+    else if (auto* write_entry = client->m_write_notifiers.get(sockfd))
+        notifier = write_entry->value;
 
-            notifier->set_enabled(true);
-            return notifier;
-        });
+    if (!notifier.has_value()) {
+        auto notifier_result = Core::Notifier::try_create(sockfd, notifier_type);
+        if (notifier_result.is_error()) {
+            dbgln("RequestServer failed to register CURL notifier for socket {}: {}", sockfd, notifier_result.error());
+            return CURLM_INTERNAL_ERROR;
+        }
+        notifier = notifier_result.release_value();
     }
+
+    auto& socket_notifier = notifier.value();
+    if (client->m_read_notifiers.contains(sockfd) || client->m_write_notifiers.contains(sockfd)) {
+        auto type_result = socket_notifier->try_set_type(notifier_type);
+        if (type_result.is_error()) {
+            dbgln("RequestServer failed to update CURL notifier for socket {}: {}", sockfd, type_result.error());
+            client->m_read_notifiers.remove(sockfd);
+            client->m_write_notifiers.remove(sockfd);
+            return CURLM_INTERNAL_ERROR;
+        }
+        auto enable_result = socket_notifier->try_set_enabled(true);
+        if (enable_result.is_error()) {
+            dbgln("RequestServer failed to enable CURL notifier for socket {}: {}", sockfd, enable_result.error());
+            client->m_read_notifiers.remove(sockfd);
+            client->m_write_notifiers.remove(sockfd);
+            return CURLM_INTERNAL_ERROR;
+        }
+    }
+
+    auto weak_notifier = socket_notifier->make_weak_ptr();
+    socket_notifier->on_activation = [client, sockfd, multi = client->m_curl_multi, weak_notifier] {
+        auto strong_notifier = weak_notifier.strong_ref();
+        if (!strong_notifier)
+            return;
+
+        int action = 0;
+        auto activation_type = strong_notifier->activation_type();
+        if (Core::has_flag(activation_type, Core::NotificationType::Read))
+            action |= CURL_CSELECT_IN;
+        if (Core::has_flag(activation_type, Core::NotificationType::Write))
+            action |= CURL_CSELECT_OUT;
+        if (Core::has_flag(activation_type, Core::NotificationType::Error) || Core::has_flag(activation_type, Core::NotificationType::HangUp))
+            action |= CURL_CSELECT_ERR;
+        if (action == 0)
+            action = CURL_CSELECT_ERR;
+
+        auto result = curl_multi_socket_action(multi, sockfd, action, nullptr);
+        if (result != CURLM_OK) {
+            dbgln("RequestServer curl_multi_socket_action failed for socket {}: {}", sockfd, curl_multi_strerror(result));
+            return;
+        }
+        client->check_active_requests();
+    };
+
+    if (what & CURL_POLL_IN)
+        client->m_read_notifiers.set(sockfd, socket_notifier);
+    else
+        client->m_read_notifiers.remove(sockfd);
+    if (what & CURL_POLL_OUT)
+        client->m_write_notifiers.set(sockfd, socket_notifier);
+    else
+        client->m_write_notifiers.remove(sockfd);
 
     return 0;
 }

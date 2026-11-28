@@ -28,8 +28,6 @@ WebSocketImplCurl::~WebSocketImplCurl()
 {
     if (m_read_notifier)
         m_read_notifier->close();
-    if (m_error_notifier)
-        m_error_notifier->close();
 
     if (m_easy_handle) {
         curl_multi_remove_handle(m_multi_handle, m_easy_handle);
@@ -381,10 +379,6 @@ void WebSocketImplCurl::discard_connection()
         m_read_notifier->close();
         m_read_notifier = nullptr;
     }
-    if (m_error_notifier) {
-        m_error_notifier->close();
-        m_error_notifier = nullptr;
-    }
     if (m_easy_handle) {
         curl_multi_remove_handle(m_multi_handle, m_easy_handle);
         curl_easy_cleanup(m_easy_handle);
@@ -444,13 +438,14 @@ bool WebSocketImplCurl::did_connect()
     if (res != CURLE_OK || socket_fd == CURL_SOCKET_BAD)
         return false;
 
-    m_read_notifier = Core::Notifier::construct(socket_fd, Core::Notifier::Type::Read);
+    auto notifier_result = Core::Notifier::try_create(socket_fd, Core::Notifier::Type::Read | Core::Notifier::Type::Error | Core::Notifier::Type::HangUp);
+    if (notifier_result.is_error()) {
+        dbgln("WebSocketImplCurl::did_connect: failed to register socket notifier: {}", notifier_result.error());
+        return false;
+    }
+    m_read_notifier = notifier_result.release_value();
     m_read_notifier->on_activation = [this] {
         read_from_socket();
-    };
-    m_error_notifier = Core::Notifier::construct(socket_fd, Core::Notifier::Type::Error | Core::Notifier::Type::HangUp);
-    m_error_notifier->on_activation = [this] {
-        on_connection_error();
     };
 
     on_connected();

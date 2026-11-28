@@ -805,17 +805,22 @@ auto Editor::get_line(ByteString const& prompt) -> Result<ByteString, Editor::Er
 
     Core::EventLoop loop;
 
-    m_notifier = Core::Notifier::construct(STDIN_FILENO, Core::Notifier::Type::Read);
+    auto notifier_result = Core::Notifier::try_create(STDIN_FILENO, Core::Notifier::Type::Read);
+    if (notifier_result.is_error()) {
+        dbgln("LibLine failed to register the input notifier: {}", notifier_result.error());
+        m_input_error = Error::ReadFailure;
+    } else {
+        m_notifier = notifier_result.release_value();
+        m_notifier->on_activation = [&] {
+            if (try_update_once().is_error())
+                loop.quit(Exit);
+        };
+    }
 
     if (m_input_error.has_value())
         loop.quit(Exit);
 
-    m_notifier->on_activation = [&] {
-        if (try_update_once().is_error())
-            loop.quit(Exit);
-    };
-
-    if (!m_incomplete_data.is_empty()) {
+    if (!m_input_error.has_value() && !m_incomplete_data.is_empty()) {
         deferred_invoke([&] {
             if (try_update_once().is_error())
                 loop.quit(Exit);

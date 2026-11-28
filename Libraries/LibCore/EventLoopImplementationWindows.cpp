@@ -211,6 +211,24 @@ static Error error_from_ntstatus(NTSTATUS status)
     return Error::from_windows_error(RtlNtStatusToDosError(status));
 }
 
+static NotificationType notification_type_from_network_events(WSANETWORKEVENTS const& events)
+{
+    NotificationType type = NotificationType::None;
+    if (events.lNetworkEvents & (FD_READ | FD_ACCEPT | FD_OOB))
+        type |= NotificationType::Read;
+    if (events.lNetworkEvents & (FD_WRITE | FD_CONNECT))
+        type |= NotificationType::Write;
+    if (events.lNetworkEvents & FD_CLOSE)
+        type |= NotificationType::HangUp;
+    for (int event_index = 0; event_index < FD_MAX_EVENTS; ++event_index) {
+        if (events.iErrorCode[event_index] != 0) {
+            type |= NotificationType::Error;
+            break;
+        }
+    }
+    return type;
+}
+
 ErrorOr<size_t> EventLoopImplementationWindows::pump_with_error(PumpMode pump_mode)
 {
     auto& event_queue = ThreadEventQueue::current();
@@ -268,14 +286,22 @@ ErrorOr<size_t> EventLoopImplementationWindows::pump_with_error(PumpMode pump_mo
             }
             if (packet->type == CompletionType::Notifer) {
                 auto* notifier_data = static_cast<EventLoopNotifier*>(packet);
-                if (notifier_data->notifier != nullptr)
-                    event_queue.post_event(notifier_data->notifier, Core::Event::Type::NotifierActivation);
                 if (notifier_data->cancel_pending) {
                     auto cancelled_packet = thread_data->cancelled_notifiers.take(notifier_data);
                     if (!cancelled_packet.has_value())
                         return Error::from_errno(EIO);
                     continue;
                 }
+                auto* notifier = notifier_data->notifier;
+                WSANETWORKEVENTS network_events {};
+                if (WSAEnumNetworkEvents(notifier->fd(), notifier_data->wait_event.handle, &network_events) != 0) {
+                    DWORD error = WSAGetLastError();
+                    (void)WSAEventSelect(notifier->fd(), NULL, 0);
+                    (void)thread_data->notifiers.take(notifier);
+                    return Error::from_windows_error(error);
+                }
+                notifier->m_activation_type |= notification_type_from_network_events(network_events) & notifier->type();
+                event_queue.post_event(notifier, Core::Event::Type::NotifierActivation);
                 NTSTATUS status = g_system.NtAssociateWaitCompletionPacket(notifier_data->wait_packet.handle, thread_data->iocp.handle, notifier_data->wait_event.handle, notifier_data, NULL, 0, 0, NULL);
                 if (!NT_SUCCESS(status)) {
                     (void)WSAEventSelect(notifier_data->notifier->fd(), NULL, 0);
@@ -327,9 +353,9 @@ static ErrorOr<int> notifier_type_to_network_event(NotificationType type)
 
     int network_events = 0;
     if (has_flag(type, NotificationType::Read))
-        network_events |= FD_READ | FD_CLOSE | FD_ACCEPT;
+        network_events |= FD_READ | FD_CLOSE | FD_ACCEPT | FD_OOB;
     if (has_flag(type, NotificationType::Write))
-        network_events |= FD_WRITE;
+        network_events |= FD_WRITE | FD_CONNECT;
     if (has_flag(type, NotificationType::HangUp) || has_flag(type, NotificationType::Error))
         network_events |= FD_CLOSE;
     if (network_events == 0)
@@ -357,6 +383,10 @@ ErrorOr<void> EventLoopManagerWindows::try_register_notifier(Notifier& notifier)
         return {};
     if (notifier.fd() < 0)
         return Error::from_errno(EBADF);
+    for (auto& existing : notifiers) {
+        if (existing.value->notifier && existing.value->notifier->fd() == notifier.fd())
+            return Error::from_errno(EBUSY);
+    }
     auto network_events = TRY(notifier_type_to_network_event(notifier.type()));
 
     OwnHandle event { CreateEvent(NULL, FALSE, FALSE, NULL) };

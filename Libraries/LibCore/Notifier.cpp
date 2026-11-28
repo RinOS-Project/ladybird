@@ -25,10 +25,10 @@ Notifier::Notifier(int fd, Type type, bool enable_immediately)
         set_enabled(true);
 }
 
-ErrorOr<NonnullRefPtr<Notifier>> Notifier::try_create(int fd, Type type)
+ErrorOr<NonnullRefPtr<Notifier>> Notifier::try_create(int fd, Type type, bool enabled)
 {
     auto notifier = adopt_ref(*new Notifier(fd, type, false));
-    TRY(notifier->try_set_enabled(true));
+    TRY(notifier->try_set_enabled(enabled));
     return notifier;
 }
 
@@ -98,6 +98,7 @@ void Notifier::event(Core::Event& event)
     if (event.type() == Core::Event::NotifierActivation) {
         if (on_activation)
             on_activation();
+        m_activation_type = Type::None;
         return;
     }
     EventReceiver::event(event);

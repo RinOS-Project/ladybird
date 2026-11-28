@@ -16,6 +16,9 @@
 
 namespace Core {
 
+class EventLoopImplementationWindows;
+class EventLoopManagerUnix;
+
 enum class NotificationType : u8 {
     None = 0,
     Read = 1,
@@ -36,7 +39,7 @@ public:
 
     void set_enabled(bool);
     ErrorOr<void> try_set_enabled(bool);
-    static ErrorOr<NonnullRefPtr<Notifier>> try_create(int fd, Type type);
+    static ErrorOr<NonnullRefPtr<Notifier>> try_create(int fd, Type type, bool enabled = true);
 
     Function<void()> on_activation;
 
@@ -44,6 +47,7 @@ public:
 
     int fd() const { return m_fd; }
     Type type() const { return m_type; }
+    Type activation_type() const { return m_activation_type; }
     void set_type(Type type);
     ErrorOr<void> try_set_type(Type type);
 
@@ -53,12 +57,16 @@ public:
     pthread_t owner_thread() const { return m_owner_thread; }
 
 private:
+    friend class EventLoopImplementationWindows;
+    friend class EventLoopManagerUnix;
+
     Notifier(int fd, Type type);
     Notifier(int fd, Type type, bool enable_immediately);
 
     pthread_t m_owner_thread {};
     int m_fd { -1 };
     Type m_type { Type::None };
+    Type m_activation_type { Type::None };
     bool m_is_enabled { false };
 };
 

@@ -313,8 +313,12 @@ void CacheEntryReader::send_to(int socket_fd, Function<void(u64)> on_complete, F
         return;
     }
 
-    m_socket_write_notifier = Core::Notifier::construct(m_socket_fd, Core::NotificationType::Write);
-    m_socket_write_notifier->set_enabled(false);
+    auto notifier_result = Core::Notifier::try_create(m_socket_fd, Core::NotificationType::Write, false);
+    if (notifier_result.is_error()) {
+        send_error(notifier_result.release_error());
+        return;
+    }
+    m_socket_write_notifier = notifier_result.release_value();
 
     m_socket_write_notifier->on_activation = [this]() {
         m_socket_write_notifier->set_enabled(false);
