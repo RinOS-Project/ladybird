@@ -342,14 +342,16 @@ void EventLoopManagerWindows::unregister_timer(intptr_t timer_id)
 
 int EventLoopManagerWindows::register_signal([[maybe_unused]] int signal_number, [[maybe_unused]] Function<void(int)> handler)
 {
-    dbgln("Core::EventLoopManagerWindows::register_signal() is not implemented");
-    VERIFY_NOT_REACHED();
+    // Windows does not provide the process-wide POSIX signal delivery contract
+    // expected by this API. Return an invalid id so callers can continue
+    // without registering a callback that will never run.
+    dbgln("Core::EventLoopManagerWindows::register_signal(): POSIX signals are unsupported");
+    return -1;
 }
 
 void EventLoopManagerWindows::unregister_signal([[maybe_unused]] int handler_id)
 {
-    dbgln("Core::EventLoopManagerWindows::unregister_signal() is not implemented");
-    VERIFY_NOT_REACHED();
+    // register_signal() never returns a valid id on Windows.
 }
 
 void EventLoopManagerWindows::did_post_event()

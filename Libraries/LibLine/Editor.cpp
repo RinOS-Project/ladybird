@@ -590,13 +590,17 @@ void Editor::initialize()
         register_key_input_callback(keybind);
 
     if (m_configuration.m_signal_mode == Configuration::WithSignalHandlers) {
-        m_signal_handlers.append(Core::EventLoop::register_signal(SIGINT, [this](int) {
+        auto interrupt_handler = Core::EventLoop::register_signal(SIGINT, [this](int) {
             Core::EventLoop::current().deferred_invoke([this] { interrupted().release_value_but_fixme_should_propagate_errors(); });
-        }));
+        });
+        if (interrupt_handler >= 0)
+            m_signal_handlers.append(interrupt_handler);
 
-        m_signal_handlers.append(Core::EventLoop::register_signal(SIGWINCH, [this](int) {
+        auto resize_handler = Core::EventLoop::register_signal(SIGWINCH, [this](int) {
             Core::EventLoop::current().deferred_invoke([this] { resized().release_value_but_fixme_should_propagate_errors(); });
-        }));
+        });
+        if (resize_handler >= 0)
+            m_signal_handlers.append(resize_handler);
     }
 
     m_initialized = true;
