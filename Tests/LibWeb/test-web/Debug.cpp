@@ -480,7 +480,15 @@ static ErrorOr<void> run_tool_and_append_output(StringBuilder& builder, StringVi
     bool finished = false;
     bool timed_out = false;
 
-    auto notifier = Core::Notifier::construct(read_fd, Core::Notifier::Type::Read);
+    auto notifier_result = Core::Notifier::try_create(read_fd, Core::Notifier::Type::Read);
+    if (notifier_result.is_error()) {
+        auto error = notifier_result.release_error();
+        (void)Core::System::kill(process.pid(), SIGKILL);
+        (void)Core::System::waitpid(process.pid(), 0);
+        (void)Core::System::close(read_fd);
+        return error;
+    }
+    auto notifier = notifier_result.release_value();
     notifier->on_activation = [&] {
         Array<u8, 4096> buffer;
         auto nread_or_error = Core::System::read(read_fd, buffer);
@@ -494,7 +502,15 @@ static ErrorOr<void> run_tool_and_append_output(StringBuilder& builder, StringVi
     auto timeout_timer = Core::Timer::create_single_shot(static_cast<int>(timeout_ms), [&] {
         timed_out = true;
     });
-    timeout_timer->start();
+    auto timer_start_result = timeout_timer->try_start();
+    if (timer_start_result.is_error()) {
+        auto error = timer_start_result.release_error();
+        notifier->close();
+        (void)Core::System::kill(process.pid(), SIGKILL);
+        (void)Core::System::waitpid(process.pid(), 0);
+        (void)Core::System::close(read_fd);
+        return error;
+    }
 
     Core::EventLoop::current().spin_until([&] {
         return finished || timed_out;
@@ -507,7 +523,7 @@ static ErrorOr<void> run_tool_and_append_output(StringBuilder& builder, StringVi
 
     (void)Core::System::waitpid(process.pid(), 0);
     (void)Core::System::close(read_fd);
-    return {};
+    return { };
 #endif
 }
 

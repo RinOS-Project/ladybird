@@ -219,29 +219,30 @@ struct ViewOutputCapture {
 
 static HashMap<WebView::ViewImplementation const*, NonnullOwnPtr<ViewOutputCapture>> s_output_captures;
 
-static ViewOutputCapture& output_capture_for_view(WebView::ViewImplementation const& view)
+static ViewOutputCapture* output_capture_for_view(WebView::ViewImplementation const& view)
 {
     auto capture = s_output_captures.get(&view);
-    VERIFY(capture.has_value());
-    return *capture.value();
+    if (!capture.has_value())
+        return nullptr;
+    return &*capture.value();
 }
 
-static void setup_output_capture_for_view(TestWebView& view)
+static ErrorOr<void> setup_output_capture_for_view(TestWebView& view)
 {
     auto pid = view.web_content_pid();
     auto process = Application::the().find_process(pid);
     if (!process.has_value())
-        return;
+        return { };
 
     auto& output_capture = process->output_capture();
     if (!output_capture.stdout_file && !output_capture.stderr_file)
-        return;
+        return { };
 
     auto view_capture = make<ViewOutputCapture>();
 
     if (output_capture.stdout_file) {
         auto fd = output_capture.stdout_file->fd();
-        view_capture->stdout_notifier = Core::Notifier::construct(fd, Core::Notifier::Type::Read);
+        view_capture->stdout_notifier = TRY(Core::Notifier::try_create(fd, Core::Notifier::Type::Read));
         view_capture->stdout_notifier->on_activation = [fd, &capture = *view_capture]() {
             char buffer[4096];
             auto nread = read(fd, buffer, sizeof(buffer));
@@ -260,7 +261,7 @@ static void setup_output_capture_for_view(TestWebView& view)
 
     if (output_capture.stderr_file) {
         auto fd = output_capture.stderr_file->fd();
-        view_capture->stderr_notifier = Core::Notifier::construct(fd, Core::Notifier::Type::Read);
+        view_capture->stderr_notifier = TRY(Core::Notifier::try_create(fd, Core::Notifier::Type::Read));
         view_capture->stderr_notifier->on_activation = [fd, &capture = *view_capture]() {
             char buffer[4096];
             auto nread = read(fd, buffer, sizeof(buffer));
@@ -278,6 +279,7 @@ static void setup_output_capture_for_view(TestWebView& view)
     }
 
     s_output_captures.set(&view, move(view_capture));
+    return { };
 }
 
 static ErrorOr<ByteString> prepare_output_path(Test const& test)
@@ -1282,15 +1284,16 @@ static void set_ui_callbacks_for_tests(TestWebView& view)
     view.on_web_content_crashed = [&view]() {
         if (auto index = s_current_test_index_by_view.get(&view); index.has_value()) {
             if (s_run_context) {
-                auto& capture = output_capture_for_view(view);
-                (void)write_output_for_test(s_run_context->tests[*index], capture);
+                if (auto* capture = output_capture_for_view(view))
+                    (void)write_output_for_test(s_run_context->tests[*index], *capture);
             }
         }
 
         // Re-setup output capture for the respawned WebContent process
         // (handle_web_content_process_crash already ran and respawned it)
         s_output_captures.remove(&view);
-        setup_output_capture_for_view(view);
+        if (auto result = setup_output_capture_for_view(view); result.is_error())
+            dbgln("test-web: failed to re-register output capture after WebContent crash: {}", result.error());
 
         if (auto index = s_current_test_index_by_view.get(&view); index.has_value()) {
             view.on_test_complete({ *index, TestResult::Crashed });
@@ -1299,7 +1302,8 @@ static void set_ui_callbacks_for_tests(TestWebView& view)
 
     view.on_web_content_process_change_for_cross_site_navigation = [&view]() {
         s_output_captures.remove(&view);
-        setup_output_capture_for_view(view);
+        if (auto result = setup_output_capture_for_view(view); result.is_error())
+            dbgln("test-web: failed to re-register output capture after cross-site navigation: {}", result.error());
     };
 }
 
@@ -1422,7 +1426,7 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
 
     // Set up output capture for each view if results directory is specified
     for (auto& view : views)
-        setup_output_capture_for_view(*view);
+        TRY(setup_output_capture_for_view(*view));
 
     // Initialize view display states (used for idle tracking even when not on TTY)
     s_view_display_states.resize(concurrency);
@@ -1576,21 +1580,22 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
                 test.end_time = UnixDateTime::now();
 
                 if (result.result == TestResult::Timeout && app.debug_timeouts) {
-                    auto& capture = output_capture_for_view(*view);
-                    StringBuilder diagnostics;
-                    append_timeout_diagnostics_to_stderr(diagnostics, *view, test, view_id);
-                    auto diagnostics_view = diagnostics.string_view();
-                    capture.stderr_buffer.append(diagnostics_view);
+                    if (auto* capture = output_capture_for_view(*view)) {
+                        StringBuilder diagnostics;
+                        append_timeout_diagnostics_to_stderr(diagnostics, *view, test, view_id);
+                        auto diagnostics_view = diagnostics.string_view();
+                        capture->stderr_buffer.append(diagnostics_view);
 
-                    if (app.verbosity >= Application::VERBOSITY_LEVEL_LOG_TEST_OUTPUT)
-                        (void)Core::System::write(STDERR_FILENO, diagnostics_view.bytes());
+                        if (app.verbosity >= Application::VERBOSITY_LEVEL_LOG_TEST_OUTPUT)
+                            (void)Core::System::write(STDERR_FILENO, diagnostics_view.bytes());
+                    }
                 }
 
                 // Write captured stdout/stderr to results directory.
                 // NOTE: On crashes, we already flushed it in on_web_content_crashed.
                 if (result.result != TestResult::Crashed) {
-                    auto& capture = output_capture_for_view(*view);
-                    (void)write_output_for_test(test, capture);
+                    if (auto* capture = output_capture_for_view(*view))
+                        (void)write_output_for_test(test, *capture);
                 }
 
                 if (app.verbosity >= Application::VERBOSITY_LEVEL_LOG_TEST_DURATION) {
@@ -1652,14 +1657,15 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
                         outln("Fail-fast: {}: {}", test_result_to_string(result.result), test.relative_path);
 
                     if (result.result == TestResult::Timeout) {
-                        auto& capture = output_capture_for_view(*view);
-                        StringBuilder backtrace_output;
-                        append_timeout_backtraces_to_stderr(backtrace_output, *view, test, view_id);
-                        auto backtrace_output_view = backtrace_output.string_view();
-                        capture.stderr_buffer.append(backtrace_output_view);
+                        if (auto* capture = output_capture_for_view(*view)) {
+                            StringBuilder backtrace_output;
+                            append_timeout_backtraces_to_stderr(backtrace_output, *view, test, view_id);
+                            auto backtrace_output_view = backtrace_output.string_view();
+                            capture->stderr_buffer.append(backtrace_output_view);
 
-                        if (app.verbosity >= Application::VERBOSITY_LEVEL_LOG_TEST_OUTPUT)
-                            (void)Core::System::write(STDERR_FILENO, backtrace_output_view.bytes());
+                            if (app.verbosity >= Application::VERBOSITY_LEVEL_LOG_TEST_OUTPUT)
+                                (void)Core::System::write(STDERR_FILENO, backtrace_output_view.bytes());
+                        }
                     }
 
                     if (s_all_tests_complete)
