@@ -8,6 +8,7 @@
 #pragma once
 
 #include <AK/BufferedStream.h>
+#include <AK/Diagnostics.h>
 #include <AK/Function.h>
 #include <AK/Stream.h>
 #include <AK/Time.h>
@@ -148,6 +149,7 @@ public:
     ErrorOr<void> set_receive_timeout(AK::Duration timeout);
 
     void setup_notifier();
+    ErrorOr<void> try_setup_notifier();
     RefPtr<Core::Notifier> notifier() { return m_notifier; }
 
 private:
@@ -208,13 +210,21 @@ private:
 
     void setup_notifier()
     {
+        auto result = try_setup_notifier();
+        if (result.is_error())
+            dbgln("TCPSocket notifier registration failed: {}", result.error());
+    }
+
+    ErrorOr<void> try_setup_notifier()
+    {
         VERIFY(is_open());
 
-        m_helper.setup_notifier();
+        TRY(m_helper.try_setup_notifier());
         m_helper.notifier()->on_activation = [this] {
             if (on_ready_to_read)
                 on_ready_to_read();
         };
+        return {};
     }
 
     PosixSocketHelper m_helper { Badge<TCPSocket> {} };
@@ -269,13 +279,21 @@ private:
 
     void setup_notifier()
     {
+        auto result = try_setup_notifier();
+        if (result.is_error())
+            dbgln("UDPSocket notifier registration failed: {}", result.error());
+    }
+
+    ErrorOr<void> try_setup_notifier()
+    {
         VERIFY(is_open());
 
-        m_helper.setup_notifier();
+        TRY(m_helper.try_setup_notifier());
         m_helper.notifier()->on_activation = [this] {
             if (on_ready_to_read)
                 on_ready_to_read();
         };
+        return {};
     }
 
     PosixSocketHelper m_helper { Badge<UDPSocket> {} };
@@ -349,13 +367,21 @@ private:
 
     void setup_notifier()
     {
+        auto result = try_setup_notifier();
+        if (result.is_error())
+            dbgln("LocalSocket notifier registration failed: {}", result.error());
+    }
+
+    ErrorOr<void> try_setup_notifier()
+    {
         VERIFY(is_open());
 
-        m_helper.setup_notifier();
+        TRY(m_helper.try_setup_notifier());
         m_helper.notifier()->on_activation = [this] {
             if (on_ready_to_read)
                 on_ready_to_read();
         };
+        return {};
     }
 
     PosixSocketHelper m_helper { Badge<LocalSocket> {} };

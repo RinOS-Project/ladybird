@@ -7,6 +7,8 @@
 #include <LibCore/LocalServer.h>
 #include <LibCore/Notifier.h>
 #include <LibCore/Socket.h>
+#include <AK/ScopeGuard.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/socket.h>
@@ -29,18 +31,24 @@ LocalServer::~LocalServer()
 
 ErrorOr<void> LocalServer::take_over_fd(int socket_fd)
 {
-    if (m_listening)
+    if (m_listening || m_fd >= 0)
         return Error::from_string_literal("Core::LocalServer: Can't perform socket takeover when already listening");
 
     m_fd = socket_fd;
+    auto notifier_result = setup_notifier();
+    if (notifier_result.is_error()) {
+        auto error = notifier_result.release_error();
+        (void)::close(m_fd);
+        m_fd = -1;
+        return error;
+    }
     m_listening = true;
-    setup_notifier();
     return {};
 }
 
-void LocalServer::setup_notifier()
+ErrorOr<void> LocalServer::setup_notifier()
 {
-    m_notifier = Notifier::construct(m_fd, Notifier::Type::Read);
+    m_notifier = TRY(Notifier::try_create(m_fd, Notifier::Type::Read));
     m_notifier->on_activation = [this] {
         if (on_accept) {
             auto maybe_client_socket = accept();
@@ -54,12 +62,21 @@ void LocalServer::setup_notifier()
             on_accept(maybe_client_socket.release_value());
         }
     };
+    return {};
 }
 
 bool LocalServer::listen(ByteString const& address)
 {
-    if (m_listening)
-        return false;
+    auto result = try_listen(address);
+    if (result.is_error())
+        dbgln("LocalServer::listen failed: {}", result.error());
+    return !result.is_error();
+}
+
+ErrorOr<void> LocalServer::try_listen(ByteString const& address)
+{
+    if (m_listening || m_fd >= 0)
+        return Error::from_errno(EADDRINUSE);
 
     int rc;
 
@@ -67,41 +84,46 @@ bool LocalServer::listen(ByteString const& address)
     m_fd = socket(AF_LOCAL, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 #else
     m_fd = socket(AF_LOCAL, SOCK_STREAM, 0);
-    int option = 1;
-    ioctl(m_fd, FIONBIO, &option);
-    fcntl(m_fd, F_SETFD, FD_CLOEXEC);
 #endif
-    VERIFY(m_fd >= 0);
+    if (m_fd < 0)
+        return Error::from_errno(errno);
+    ArmedScopeGuard close_fd { [this] {
+        if (m_fd >= 0) {
+            (void)::close(m_fd);
+            m_fd = -1;
+        }
+    } };
+#ifndef SOCK_NONBLOCK
+    int option = 1;
+    if (ioctl(m_fd, FIONBIO, &option) < 0)
+        return Error::from_errno(errno);
+    if (fcntl(m_fd, F_SETFD, FD_CLOEXEC) < 0)
+        return Error::from_errno(errno);
+#endif
 #if !defined(AK_OS_MACOS) && !defined(AK_OS_IOS)
     rc = fchmod(m_fd, 0600);
-    if (rc < 0) {
-        perror("fchmod");
-        VERIFY_NOT_REACHED();
-    }
+    if (rc < 0)
+        return Error::from_errno(errno);
 #endif
 
     auto socket_address = SocketAddress::local(address);
     auto un_optional = socket_address.to_sockaddr_un();
-    if (!un_optional.has_value()) {
-        perror("bind");
-        return false;
-    }
+    if (!un_optional.has_value())
+        return Error::from_errno(EINVAL);
     auto un = un_optional.value();
     rc = ::bind(m_fd, (sockaddr const*)&un, sizeof(un));
-    if (rc < 0) {
-        perror("bind");
-        return false;
-    }
+    if (rc < 0)
+        return Error::from_errno(errno);
 
     rc = ::listen(m_fd, 5);
-    if (rc < 0) {
-        perror("listen");
-        return false;
-    }
+    if (rc < 0)
+        return Error::from_errno(errno);
+
+    TRY(setup_notifier());
 
     m_listening = true;
-    setup_notifier();
-    return true;
+    close_fd.disarm();
+    return {};
 }
 
 ErrorOr<NonnullOwnPtr<LocalSocket>> LocalServer::accept()

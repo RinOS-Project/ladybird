@@ -124,8 +124,16 @@ ErrorOr<size_t> PosixSocketHelper::pending_bytes() const
 
 void PosixSocketHelper::setup_notifier()
 {
+    auto result = try_setup_notifier();
+    if (result.is_error())
+        dbgln("Socket notifier registration failed: {}", result.error());
+}
+
+ErrorOr<void> PosixSocketHelper::try_setup_notifier()
+{
     if (!m_notifier)
-        m_notifier = Notifier::construct(m_fd, Notifier::Type::Read);
+        m_notifier = TRY(Notifier::try_create(m_fd, Notifier::Type::Read));
+    return {};
 }
 
 void PosixSocketHelper::close()
@@ -154,7 +162,7 @@ ErrorOr<NonnullOwnPtr<LocalSocket>> LocalSocket::adopt_fd(int fd, PreventSIGPIPE
 
     auto socket = adopt_own(*new LocalSocket(prevent_sigpipe));
     socket->m_helper.set_fd(fd);
-    socket->setup_notifier();
+    TRY(socket->try_setup_notifier());
     return socket;
 }
 
@@ -185,7 +193,7 @@ ErrorOr<NonnullOwnPtr<LocalSocket>> LocalSocket::connect(ByteString const& path,
 
     TRY(connect_local(fd, path));
 
-    socket->setup_notifier();
+    TRY(socket->try_setup_notifier());
     return socket;
 }
 
@@ -307,7 +315,7 @@ ErrorOr<NonnullOwnPtr<UDPSocket>> UDPSocket::connect(SocketAddress const& addres
 
     TRY(connect_inet(fd, address));
 
-    socket->setup_notifier();
+    TRY(socket->try_setup_notifier());
     return socket;
 }
 
@@ -350,7 +358,7 @@ ErrorOr<NonnullOwnPtr<TCPSocket>> TCPSocket::connect(SocketAddress const& addres
 
     TRY(connect_inet(fd, address));
 
-    socket->setup_notifier();
+    TRY(socket->try_setup_notifier());
     return socket;
 }
 
@@ -361,7 +369,7 @@ ErrorOr<NonnullOwnPtr<TCPSocket>> TCPSocket::adopt_fd(int fd)
 
     auto socket = TRY(adopt_nonnull_own_or_enomem(new (nothrow) TCPSocket()));
     socket->m_helper.set_fd(fd);
-    socket->setup_notifier();
+    TRY(socket->try_setup_notifier());
     return socket;
 }
 

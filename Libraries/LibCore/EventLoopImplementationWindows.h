@@ -22,6 +22,8 @@ public:
 
     virtual void register_notifier(Notifier&) override;
     virtual void unregister_notifier(Notifier&) override;
+    virtual ErrorOr<void> try_register_notifier(Notifier&) override;
+    virtual ErrorOr<void> try_unregister_notifier(Notifier&) override;
 
     virtual void did_post_event() override;
 
@@ -38,6 +40,8 @@ public:
 
     virtual int exec() override;
     virtual size_t pump(PumpMode) override;
+    virtual ErrorOr<int> exec_with_error() override;
+    virtual ErrorOr<size_t> pump_with_error(PumpMode) override;
     virtual void quit(int) override;
     virtual void wake() override;
     virtual bool was_exit_requested() const override { return m_exit_requested; }

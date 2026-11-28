@@ -9,6 +9,7 @@
 #pragma once
 
 #include <AK/AtomicRefCounted.h>
+#include <AK/Error.h>
 #include <AK/Forward.h>
 #include <AK/Function.h>
 #include <AK/Noncopyable.h>
@@ -61,14 +62,17 @@ public:
 
     // Pump the event loop until its exit is requested.
     int exec();
+    ErrorOr<int> try_exec();
 
     // Process events, generally called by exec() in a loop.
     // This should really only be used for integrating with other event loops.
     // The wait mode determines whether pump() uses select() to wait for the next event.
     size_t pump(WaitMode = WaitMode::WaitForEvents);
+    ErrorOr<size_t> try_pump(WaitMode = WaitMode::WaitForEvents);
 
     // Pump the event loop until some condition is met.
     void spin_until(Function<bool()>);
+    ErrorOr<void> try_spin_until(Function<bool()>);
 
     void deferred_invoke(ESCAPING Function<void()>);
 
@@ -83,7 +87,9 @@ public:
     static void unregister_timer(intptr_t timer_id);
 
     static void register_notifier(Badge<Notifier>, Notifier&);
+    static ErrorOr<void> try_register_notifier(Badge<Notifier>, Notifier&);
     static void unregister_notifier(Badge<Notifier>, Notifier&);
+    static ErrorOr<void> try_unregister_notifier(Badge<Notifier>, Notifier&);
 
     // Returns a nonnegative registration id, or -1 when signal delivery is
     // unavailable on the current platform.

@@ -179,7 +179,12 @@ ErrorOr<NonnullRefPtr<FileWatcher>> FileWatcher::create(FileWatcherFlags flags)
     if (watcher_fd < 0)
         return Error::from_errno(errno);
 
-    auto notifier = Notifier::construct(watcher_fd, Notifier::Type::Read);
+    auto notifier_result = Notifier::try_create(watcher_fd, Notifier::Type::Read);
+    if (notifier_result.is_error()) {
+        (void)::close(watcher_fd);
+        return notifier_result.release_error();
+    }
+    auto notifier = notifier_result.release_value();
     auto watcher = adopt_nonnull_ref_or_enomem(new (nothrow) FileWatcher(watcher_fd, move(notifier)));
     if (watcher.is_error()) {
         (void)::close(watcher_fd);

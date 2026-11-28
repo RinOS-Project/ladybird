@@ -7,6 +7,8 @@
 #pragma once
 
 #include <AK/Function.h>
+#include <AK/Error.h>
+#include <AK/NonnullRefPtr.h>
 #include <LibCore/Event.h>
 #include <LibCore/EventReceiver.h>
 #include <LibCore/Export.h>
@@ -33,6 +35,8 @@ public:
     virtual ~Notifier() override;
 
     void set_enabled(bool);
+    ErrorOr<void> try_set_enabled(bool);
+    static ErrorOr<NonnullRefPtr<Notifier>> try_create(int fd, Type type);
 
     Function<void()> on_activation;
 
@@ -41,6 +45,7 @@ public:
     int fd() const { return m_fd; }
     Type type() const { return m_type; }
     void set_type(Type type);
+    ErrorOr<void> try_set_type(Type type);
 
     void event(Core::Event&) override;
 
@@ -49,6 +54,7 @@ public:
 
 private:
     Notifier(int fd, Type type);
+    Notifier(int fd, Type type, bool enable_immediately);
 
     pthread_t m_owner_thread {};
     int m_fd { -1 };

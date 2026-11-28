@@ -7,6 +7,7 @@
  */
 
 #include <AK/Badge.h>
+#include <AK/Diagnostics.h>
 #include <AK/Vector.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/EventLoopImplementation.h>
@@ -95,20 +96,48 @@ public:
 
 int EventLoop::exec()
 {
+    auto result = try_exec();
+    if (result.is_error()) {
+        dbgln("EventLoop::exec() failed: {}", result.error());
+        return -1;
+    }
+    return result.release_value();
+}
+
+ErrorOr<int> EventLoop::try_exec()
+{
     EventLoopPusher pusher(*this);
-    return m_impl->exec();
+    return m_impl->exec_with_error();
 }
 
 void EventLoop::spin_until(Function<bool()> goal_condition)
 {
+    auto result = try_spin_until(move(goal_condition));
+    if (result.is_error())
+        dbgln("EventLoop::spin_until() failed: {}", result.error());
+}
+
+ErrorOr<void> EventLoop::try_spin_until(Function<bool()> goal_condition)
+{
     EventLoopPusher pusher(*this);
     while (!goal_condition())
-        pump();
+        TRY(try_pump());
+    return {};
 }
 
 size_t EventLoop::pump(WaitMode mode)
 {
-    return m_impl->pump(mode == WaitMode::WaitForEvents ? EventLoopImplementation::PumpMode::WaitForEvents : EventLoopImplementation::PumpMode::DontWaitForEvents);
+    auto result = try_pump(mode);
+    if (result.is_error()) {
+        dbgln("EventLoop::pump() failed: {}", result.error());
+        return 0;
+    }
+    return result.release_value();
+}
+
+ErrorOr<size_t> EventLoop::try_pump(WaitMode mode)
+{
+    return m_impl->pump_with_error(mode == WaitMode::WaitForEvents ? EventLoopImplementation::PumpMode::WaitForEvents : EventLoopImplementation::PumpMode::DontWaitForEvents);
 }
 
 int EventLoop::register_signal(int signal_number, Function<void(int)> handler)
@@ -136,9 +165,19 @@ void EventLoop::register_notifier(Badge<Notifier>, Notifier& notifier)
     EventLoopManager::the().register_notifier(notifier);
 }
 
+ErrorOr<void> EventLoop::try_register_notifier(Badge<Notifier>, Notifier& notifier)
+{
+    return EventLoopManager::the().try_register_notifier(notifier);
+}
+
 void EventLoop::unregister_notifier(Badge<Notifier>, Notifier& notifier)
 {
     EventLoopManager::the().unregister_notifier(notifier);
+}
+
+ErrorOr<void> EventLoop::try_unregister_notifier(Badge<Notifier>, Notifier& notifier)
+{
+    return EventLoopManager::the().try_unregister_notifier(notifier);
 }
 
 void EventLoop::wake()

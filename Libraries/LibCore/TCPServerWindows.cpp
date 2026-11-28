@@ -5,6 +5,7 @@
  */
 
 #include <AK/IPv4Address.h>
+#include <AK/Diagnostics.h>
 #include <AK/Types.h>
 #include <LibCore/Notifier.h>
 #include <LibCore/Socket.h>
@@ -39,7 +40,8 @@ TCPServer::TCPServer(int fd)
 
 TCPServer::~TCPServer()
 {
-    MUST(Core::System::close(m_fd));
+    if (m_fd >= 0)
+        MUST(Core::System::close(m_fd));
 }
 
 ErrorOr<void> TCPServer::listen(IPv4Address const& address, u16 port, AllowAddressReuse allow_address_reuse)
@@ -57,13 +59,25 @@ ErrorOr<void> TCPServer::listen(IPv4Address const& address, u16 port, AllowAddre
 
     TRY(Core::System::bind(m_fd, (sockaddr const*)&in, sizeof(in)));
     TRY(Core::System::listen(m_fd, 5));
-    m_listening = true;
 
-    m_notifier = Notifier::construct(m_fd, Notifier::Type::Read);
+    auto notifier_result = Notifier::try_create(m_fd, Notifier::Type::Read);
+    if (notifier_result.is_error()) {
+        auto error = notifier_result.release_error();
+        auto close_result = Core::System::close(m_fd);
+        if (close_result.is_error()) {
+            dbgln("TCPServer could not close its listener after notifier registration failed: {}", close_result.error());
+            m_listening = true;
+        } else {
+            m_fd = -1;
+        }
+        return error;
+    }
+    m_notifier = notifier_result.release_value();
     m_notifier->on_activation = [this] {
         if (on_ready_to_accept)
             on_ready_to_accept();
     };
+    m_listening = true;
     return {};
 }
 

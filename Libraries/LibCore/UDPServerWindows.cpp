@@ -5,6 +5,7 @@
  */
 
 #include <AK/IPv4Address.h>
+#include <AK/Diagnostics.h>
 #include <AK/Types.h>
 #include <LibCore/Notifier.h>
 #include <LibCore/Socket.h>
@@ -12,6 +13,7 @@
 #include <LibCore/UDPServer.h>
 
 #include <AK/Windows.h>
+#include <errno.h>
 
 namespace Core {
 
@@ -26,30 +28,48 @@ UDPServer::UDPServer()
 
 UDPServer::~UDPServer()
 {
-    MUST(Core::System::close(m_fd));
+    if (m_fd >= 0)
+        MUST(Core::System::close(m_fd));
 }
 
 bool UDPServer::bind(IPv4Address const& address, u16 port)
 {
+    auto result = try_bind(address, port);
+    if (result.is_error())
+        dbgln("UDPServer::bind failed: {}", result.error());
+    return !result.is_error();
+}
+
+ErrorOr<void> UDPServer::try_bind(IPv4Address const& address, u16 port)
+{
     if (m_bound)
-        return false;
+        return Error::from_errno(EADDRINUSE);
 
     auto socket_address = SocketAddress(address, port);
     auto in = socket_address.to_sockaddr_in();
     auto bind_result = Core::System::bind(m_fd, (sockaddr const*)&in, sizeof(in));
-    if (bind_result.is_error()) {
-        perror("UDPServer::bind");
-        return false;
+    if (bind_result.is_error())
+        return bind_result.release_error();
+
+    auto notifier_result = Notifier::try_create(m_fd, Notifier::Type::Read);
+    if (notifier_result.is_error()) {
+        auto error = notifier_result.release_error();
+        auto close_result = Core::System::close(m_fd);
+        if (!close_result.is_error())
+            m_fd = -1;
+        else {
+            m_bound = true;
+            dbgln("UDPServer could not close its socket after notifier registration failed: {}", close_result.error());
+        }
+        return error;
     }
-
-    m_bound = true;
-
-    m_notifier = Notifier::construct(m_fd, Notifier::Type::Read);
+    m_notifier = notifier_result.release_value();
     m_notifier->on_activation = [this] {
         if (on_ready_to_receive)
             on_ready_to_receive();
     };
-    return true;
+    m_bound = true;
+    return {};
 }
 
 ErrorOr<ByteBuffer> UDPServer::receive(size_t size, sockaddr_in& in)

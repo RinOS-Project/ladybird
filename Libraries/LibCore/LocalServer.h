@@ -20,6 +20,7 @@ public:
     ErrorOr<void> take_over_fd(int socket_fd);
     bool is_listening() const { return m_listening; }
     bool listen(ByteString const& address);
+    ErrorOr<void> try_listen(ByteString const& address);
 
     ErrorOr<NonnullOwnPtr<LocalSocket>> accept();
 
@@ -29,7 +30,7 @@ public:
 private:
     LocalServer();
 
-    void setup_notifier();
+    ErrorOr<void> setup_notifier();
 
     int m_fd { -1 };
     bool m_listening { false };

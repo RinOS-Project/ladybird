@@ -11,7 +11,9 @@
 #include <AK/Diagnostics.h>
 #include <AK/HashMap.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/Optional.h>
 #include <AK/Windows.h>
+#include <winternl.h>
 #include <LibCore/EventLoopImplementationWindows.h>
 #include <LibCore/Notifier.h>
 #include <LibCore/ThreadEventQueue.h>
@@ -72,6 +74,8 @@ struct CompletionPacket {
     CompletionType type;
 };
 
+static Error error_from_ntstatus(NTSTATUS status);
+
 struct EventLoopWake final : CompletionPacket {
     OwnHandle wait_packet;
     OwnHandle wait_event;
@@ -97,6 +101,7 @@ struct EventLoopNotifier final : CompletionPacket {
     }
 
     Notifier* notifier;
+    bool cancel_pending { false };
     OwnHandle wait_packet;
     OwnHandle wait_event;
 };
@@ -115,36 +120,51 @@ struct ThreadData {
     {
         wake_data->type = CompletionType::Wake;
         wake_data->wait_event.handle = CreateEvent(NULL, FALSE, FALSE, NULL);
+        if (!wake_data->wait_event.handle) {
+            initialization_error = Error::from_windows_error();
+            return;
+        }
 
         // Consider a way for different event loops to have a different number of threads
         iocp.handle = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
-        VERIFY(iocp.handle);
+        if (!iocp.handle) {
+            initialization_error = Error::from_windows_error();
+            return;
+        }
 
         NTSTATUS status = g_system.NtCreateWaitCompletionPacket(&wake_data->wait_packet.handle, GENERIC_READ | GENERIC_WRITE, NULL);
-        VERIFY(NT_SUCCESS(status));
+        if (!NT_SUCCESS(status)) {
+            initialization_error = error_from_ntstatus(status);
+            return;
+        }
         status = g_system.NtAssociateWaitCompletionPacket(wake_data->wait_packet.handle, iocp.handle, wake_data->wait_event.handle, wake_data.ptr(), NULL, 0, 0, NULL);
-        VERIFY(NT_SUCCESS(status));
+        if (!NT_SUCCESS(status))
+            initialization_error = error_from_ntstatus(status);
     }
     ~ThreadData()
     {
-        NTSTATUS status = g_system.NtCancelWaitCompletionPacket(wake_data->wait_packet.handle, TRUE);
-        VERIFY(NT_SUCCESS(status));
+        if (wake_data->wait_packet.handle) {
+            NTSTATUS status = g_system.NtCancelWaitCompletionPacket(wake_data->wait_packet.handle, TRUE);
+            if (!NT_SUCCESS(status))
+                dbgln("Failed to cancel the Windows event-loop wake packet during teardown: {}", error_from_ntstatus(status));
+        }
     }
 
     OwnHandle iocp;
+    Optional<Error> initialization_error;
 
     // These are only used to register and unregister. The event loop doesn't access these.
     HashMap<intptr_t, NonnullOwnPtr<EventLoopTimer>> timers;
     HashMap<Notifier*, NonnullOwnPtr<EventLoopNotifier>> notifiers;
+    HashMap<EventLoopNotifier*, NonnullOwnPtr<EventLoopNotifier>> cancelled_notifiers;
 
     // The wake completion packet is posted to the thread's event loop to wake it.
     NonnullOwnPtr<EventLoopWake> wake_data;
 };
 
 EventLoopImplementationWindows::EventLoopImplementationWindows()
-    : m_wake_event(ThreadData::the()->wake_data->wait_event.handle)
+    : m_wake_event(ThreadData::the() ? ThreadData::the()->wake_data->wait_event.handle : nullptr)
 {
-    VERIFY(m_wake_event);
 }
 
 EventLoopImplementationWindows::~EventLoopImplementationWindows()
@@ -153,20 +173,48 @@ EventLoopImplementationWindows::~EventLoopImplementationWindows()
 
 int EventLoopImplementationWindows::exec()
 {
+    auto result = exec_with_error();
+    if (result.is_error()) {
+        dbgln("Windows event loop failed: {}", result.error());
+        return -1;
+    }
+    return result.release_value();
+}
+
+ErrorOr<int> EventLoopImplementationWindows::exec_with_error()
+{
     for (;;) {
         if (m_exit_requested)
             return m_exit_code;
-        pump(PumpMode::WaitForEvents);
+        TRY(pump_with_error(PumpMode::WaitForEvents));
     }
-    VERIFY_NOT_REACHED();
 }
 
 static constexpr bool debug_event_loop = false;
 
 size_t EventLoopImplementationWindows::pump(PumpMode pump_mode)
 {
+    auto result = pump_with_error(pump_mode);
+    if (result.is_error()) {
+        dbgln("Windows event loop pump failed: {}", result.error());
+        return 0;
+    }
+    return result.release_value();
+}
+
+static Error error_from_ntstatus(NTSTATUS status)
+{
+    return Error::from_windows_error(RtlNtStatusToDosError(status));
+}
+
+ErrorOr<size_t> EventLoopImplementationWindows::pump_with_error(PumpMode pump_mode)
+{
     auto& event_queue = ThreadEventQueue::current();
     auto* thread_data = ThreadData::the();
+    if (!thread_data)
+        return Error::from_errno(ENOMEM);
+    if (thread_data->initialization_error.has_value())
+        return Error::copy(thread_data->initialization_error.value());
 
     // NOTE: The number of entries to dequeue is to be optimized. Ideally we always dequeue all outstanding packets,
     // but we don't want to increase the cost of each pump unnecessarily. If more than one entry is never dequeued
@@ -191,7 +239,8 @@ size_t EventLoopImplementationWindows::pump(PumpMode pump_mode)
             if (packet->type == CompletionType::Wake) {
                 auto* wake_data = static_cast<EventLoopWake*>(packet);
                 NTSTATUS status = g_system.NtAssociateWaitCompletionPacket(wake_data->wait_packet.handle, thread_data->iocp.handle, wake_data->wait_event.handle, wake_data, NULL, 0, 0, NULL);
-                VERIFY(NT_SUCCESS(status));
+                if (!NT_SUCCESS(status))
+                    return error_from_ntstatus(status);
                 continue;
             }
             if (packet->type == CompletionType::Timer) {
@@ -200,18 +249,31 @@ size_t EventLoopImplementationWindows::pump(PumpMode pump_mode)
                     event_queue.post_event(owner, Event::Type::Timer);
                 if (timer->is_periodic) {
                     NTSTATUS status = g_system.NtAssociateWaitCompletionPacket(timer->wait_packet.handle, thread_data->iocp.handle, timer->timer.handle, timer, NULL, 0, 0, NULL);
-                    VERIFY(NT_SUCCESS(status));
+                    if (!NT_SUCCESS(status))
+                        return error_from_ntstatus(status);
                 }
                 continue;
             }
             if (packet->type == CompletionType::Notifer) {
                 auto* notifier_data = static_cast<EventLoopNotifier*>(packet);
-                event_queue.post_event(notifier_data->notifier, Core::Event::Type::NotifierActivation);
+                if (notifier_data->notifier != nullptr)
+                    event_queue.post_event(notifier_data->notifier, Core::Event::Type::NotifierActivation);
+                if (notifier_data->cancel_pending) {
+                    auto cancelled_packet = thread_data->cancelled_notifiers.take(notifier_data);
+                    if (!cancelled_packet.has_value())
+                        return Error::from_errno(EIO);
+                    continue;
+                }
                 NTSTATUS status = g_system.NtAssociateWaitCompletionPacket(notifier_data->wait_packet.handle, thread_data->iocp.handle, notifier_data->wait_event.handle, notifier_data, NULL, 0, 0, NULL);
-                VERIFY(NT_SUCCESS(status));
+                if (!NT_SUCCESS(status)) {
+                    (void)WSAEventSelect(notifier_data->notifier->fd(), NULL, 0);
+                    (void)thread_data->notifiers.take(notifier_data->notifier);
+                    return error_from_ntstatus(status);
+                }
                 continue;
             }
-            VERIFY_NOT_REACHED();
+            dbgln("Windows event loop received an unknown completion packet type");
+            return Error::from_errno(EIO);
         }
     } else {
         DWORD error = GetLastError();
@@ -220,7 +282,7 @@ size_t EventLoopImplementationWindows::pump(PumpMode pump_mode)
             break;
         default:
             dbgln("GetQueuedCompletionStatusEx failed with unexpected error: {}", Error::from_windows_error(error));
-            VERIFY_NOT_REACHED();
+            return Error::from_windows_error(error);
         }
     }
 
@@ -235,10 +297,11 @@ void EventLoopImplementationWindows::quit(int code)
 
 void EventLoopImplementationWindows::wake()
 {
-    SetEvent(m_wake_event);
+    if (m_wake_event && !SetEvent(m_wake_event))
+        dbgln("Failed to signal the Windows event-loop wake event: {}", Error::from_windows_error());
 }
 
-static int notifier_type_to_network_event(NotificationType type)
+static ErrorOr<int> notifier_type_to_network_event(NotificationType type)
 {
     auto bits = static_cast<u8>(type);
     auto supported_bits = static_cast<u8>(NotificationType::Read)
@@ -247,7 +310,7 @@ static int notifier_type_to_network_event(NotificationType type)
         | static_cast<u8>(NotificationType::Error);
     if ((bits & ~supported_bits) != 0) {
         dbgln("Unsupported Windows notifier type mask: {}", bits);
-        return 0;
+        return Error::from_errno(EINVAL);
     }
 
     int network_events = 0;
@@ -257,47 +320,97 @@ static int notifier_type_to_network_event(NotificationType type)
         network_events |= FD_WRITE;
     if (has_flag(type, NotificationType::HangUp) || has_flag(type, NotificationType::Error))
         network_events |= FD_CLOSE;
+    if (network_events == 0)
+        return Error::from_errno(EINVAL);
     return network_events;
 }
 
 void EventLoopManagerWindows::register_notifier(Notifier& notifier)
 {
+    auto result = try_register_notifier(notifier);
+    if (result.is_error())
+        dbgln("Windows notifier registration failed: {}", result.error());
+}
+
+ErrorOr<void> EventLoopManagerWindows::try_register_notifier(Notifier& notifier)
+{
     auto* thread_data = ThreadData::the();
+    if (!thread_data)
+        return Error::from_errno(ENOMEM);
+    if (thread_data->initialization_error.has_value())
+        return Error::copy(thread_data->initialization_error.value());
     auto& notifiers = thread_data->notifiers;
 
     if (notifiers.contains(&notifier))
-        return;
+        return {};
+    if (notifier.fd() < 0)
+        return Error::from_errno(EBADF);
+    auto network_events = TRY(notifier_type_to_network_event(notifier.type()));
 
-    HANDLE event = CreateEvent(NULL, FALSE, FALSE, NULL);
-    VERIFY(event);
-    int rc = WSAEventSelect(notifier.fd(), event, notifier_type_to_network_event(notifier.type()));
-    VERIFY(!rc);
+    OwnHandle event { CreateEvent(NULL, FALSE, FALSE, NULL) };
+    if (!event.handle)
+        return Error::from_windows_error();
+    int rc = WSAEventSelect(notifier.fd(), event.handle, network_events);
+    if (rc != 0)
+        return Error::from_windows_error(WSAGetLastError());
 
     auto notifier_data = make<EventLoopNotifier>();
     notifier_data->type = CompletionType::Notifer;
     notifier_data->notifier = &notifier;
-    notifier_data->wait_event.handle = event;
+    notifier_data->wait_event = move(event);
     NTSTATUS status = g_system.NtCreateWaitCompletionPacket(&notifier_data->wait_packet.handle, GENERIC_READ | GENERIC_WRITE, NULL);
-    VERIFY(NT_SUCCESS(status));
-    status = g_system.NtAssociateWaitCompletionPacket(notifier_data->wait_packet.handle, thread_data->iocp.handle, event, notifier_data.ptr(), NULL, 0, 0, NULL);
-    VERIFY(NT_SUCCESS(status));
+    if (!NT_SUCCESS(status)) {
+        (void)WSAEventSelect(notifier.fd(), NULL, 0);
+        return error_from_ntstatus(status);
+    }
+    status = g_system.NtAssociateWaitCompletionPacket(notifier_data->wait_packet.handle, thread_data->iocp.handle, notifier_data->wait_event.handle, notifier_data.ptr(), NULL, 0, 0, NULL);
+    if (!NT_SUCCESS(status)) {
+        (void)WSAEventSelect(notifier.fd(), NULL, 0);
+        return error_from_ntstatus(status);
+    }
     notifiers.set(&notifier, move(notifier_data));
+    return {};
 }
 
 void EventLoopManagerWindows::unregister_notifier(Notifier& notifier)
 {
+    auto result = try_unregister_notifier(notifier);
+    if (result.is_error())
+        dbgln("Windows notifier cancellation is draining asynchronously: {}", result.error());
+}
+
+ErrorOr<void> EventLoopManagerWindows::try_unregister_notifier(Notifier& notifier)
+{
     auto* thread_data = ThreadData::the();
-    VERIFY(thread_data);
+    if (!thread_data)
+        return Error::from_errno(ENOMEM);
+    if (thread_data->initialization_error.has_value())
+        return Error::copy(thread_data->initialization_error.value());
 
     auto& notifiers = thread_data->notifiers;
     auto maybe_notifier_data = notifiers.take(&notifier);
     if (!maybe_notifier_data.has_value())
-        return;
+        return {};
     auto notifier_data = move(maybe_notifier_data.value());
+    int deselect_result = WSAEventSelect(notifier.fd(), NULL, 0);
+    DWORD deselect_error = deselect_result == 0 ? 0 : WSAGetLastError();
     // We are removing the signalled packets since the caller no longer expects them
     NTSTATUS status = g_system.NtCancelWaitCompletionPacket(notifier_data->wait_packet.handle, TRUE);
-    VERIFY(NT_SUCCESS(status));
+    if (!NT_SUCCESS(status)) {
+        // A failed cancellation may mean the completion is already queued. Keep
+        // its packet storage registered until the event loop drains it, and
+        // sever the raw notifier pointer before callers can destroy the object.
+        notifier_data->notifier = nullptr;
+        notifier_data->cancel_pending = true;
+        if (!SetEvent(notifier_data->wait_event.handle))
+            dbgln("Failed to wake the Windows event loop to drain a cancelled notifier: {}", Error::from_windows_error());
+        thread_data->cancelled_notifiers.set(notifier_data.ptr(), move(notifier_data));
+        return error_from_ntstatus(status);
+    }
     // TODO: Reuse the data structure
+    if (deselect_error != 0)
+        return Error::from_windows_error(deselect_error);
+    return {};
 }
 
 intptr_t EventLoopManagerWindows::register_timer(EventReceiver& object, int milliseconds, bool should_reload)

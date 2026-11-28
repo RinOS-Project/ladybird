@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Error.h>
 #include <AK/Function.h>
 #include <LibCore/Export.h>
 #include <LibCore/Forward.h>
@@ -30,6 +31,20 @@ public:
     virtual void register_notifier(Notifier&) = 0;
     virtual void unregister_notifier(Notifier&) = 0;
 
+    // Platforms with fallible notifier backends override this entry point so
+    // callers that need the registration result can handle it. Existing
+    // backends retain their established registration path.
+    virtual ErrorOr<void> try_register_notifier(Notifier& notifier)
+    {
+        register_notifier(notifier);
+        return {};
+    }
+    virtual ErrorOr<void> try_unregister_notifier(Notifier& notifier)
+    {
+        unregister_notifier(notifier);
+        return {};
+    }
+
     virtual void did_post_event() = 0;
 
     // FIXME: These APIs only exist for obscure use-cases inside SerenityOS. Try to get rid of them.
@@ -51,6 +66,8 @@ public:
 
     virtual int exec() = 0;
     virtual size_t pump(PumpMode) = 0;
+    virtual ErrorOr<int> exec_with_error() { return exec(); }
+    virtual ErrorOr<size_t> pump_with_error(PumpMode mode) { return pump(mode); }
     virtual void quit(int) = 0;
     virtual void wake() = 0;
     virtual bool was_exit_requested() const = 0;

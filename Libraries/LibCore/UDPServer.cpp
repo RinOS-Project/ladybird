@@ -6,6 +6,7 @@
  */
 
 #include <AK/IPv4Address.h>
+#include <AK/Diagnostics.h>
 #include <AK/Types.h>
 #include <LibCore/Notifier.h>
 #include <LibCore/System.h>
@@ -36,30 +37,44 @@ UDPServer::UDPServer()
 
 UDPServer::~UDPServer()
 {
-    ::close(m_fd);
+    if (m_fd >= 0)
+        ::close(m_fd);
 }
 
 bool UDPServer::bind(IPv4Address const& address, u16 port)
 {
+    auto result = try_bind(address, port);
+    if (result.is_error())
+        dbgln("UDPServer::bind failed: {}", result.error());
+    return !result.is_error();
+}
+
+ErrorOr<void> UDPServer::try_bind(IPv4Address const& address, u16 port)
+{
     if (m_bound)
-        return false;
+        return Error::from_errno(EADDRINUSE);
 
     auto saddr = SocketAddress(address, port);
     auto in = saddr.to_sockaddr_in();
 
     if (::bind(m_fd, (sockaddr const*)&in, sizeof(in)) != 0) {
-        perror("UDPServer::bind");
-        return false;
+        return Error::from_errno(errno);
     }
 
-    m_bound = true;
-
-    m_notifier = Notifier::construct(m_fd, Notifier::Type::Read);
+    auto notifier_result = Notifier::try_create(m_fd, Notifier::Type::Read);
+    if (notifier_result.is_error()) {
+        auto error = notifier_result.release_error();
+        (void)::close(m_fd);
+        m_fd = -1;
+        return error;
+    }
+    m_notifier = notifier_result.release_value();
     m_notifier->on_activation = [this] {
         if (on_ready_to_receive)
             on_ready_to_receive();
     };
-    return true;
+    m_bound = true;
+    return {};
 }
 
 ErrorOr<ByteBuffer> UDPServer::receive(size_t size, sockaddr_in& in)
