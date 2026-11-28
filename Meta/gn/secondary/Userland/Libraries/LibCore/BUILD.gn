@@ -107,6 +107,8 @@ source_set("sources") {
       "Platform/ProcessStatisticsMach.cpp",
       "Platform/ProcessStatisticsMach.h",
     ]
+  } else if (current_os == "win") {
+    sources += [ "Platform/ProcessStatisticsWindows.cpp" ]
   } else {
     sources += [ "Platform/ProcessStatisticsUnimplemented.cpp" ]
   }
