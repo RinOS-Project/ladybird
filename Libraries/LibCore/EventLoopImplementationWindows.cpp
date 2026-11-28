@@ -103,7 +103,8 @@ struct EventLoopNotifier final : CompletionPacket {
     {
     }
 
-    Notifier* notifier;
+    int fd { -1 };
+    Vector<Notifier*> subscribers;
     bool cancel_pending { false };
     OwnHandle wait_packet;
     OwnHandle wait_event;
@@ -159,7 +160,8 @@ struct ThreadData {
     // These are only used to register and unregister. The event loop doesn't access these.
     HashMap<intptr_t, NonnullOwnPtr<EventLoopTimer>> timers;
     HashMap<EventLoopTimer*, NonnullOwnPtr<EventLoopTimer>> cancelled_timers;
-    HashMap<Notifier*, NonnullOwnPtr<EventLoopNotifier>> notifiers;
+    HashMap<Notifier*, EventLoopNotifier*> notifiers;
+    HashMap<int, NonnullOwnPtr<EventLoopNotifier>> notifier_events;
     HashMap<EventLoopNotifier*, NonnullOwnPtr<EventLoopNotifier>> cancelled_notifiers;
 
     // The wake completion packet is posted to the thread's event loop to wake it.
@@ -292,20 +294,37 @@ ErrorOr<size_t> EventLoopImplementationWindows::pump_with_error(PumpMode pump_mo
                         return Error::from_errno(EIO);
                     continue;
                 }
-                auto* notifier = notifier_data->notifier;
                 WSANETWORKEVENTS network_events {};
-                if (WSAEnumNetworkEvents(notifier->fd(), notifier_data->wait_event.handle, &network_events) != 0) {
+                if (WSAEnumNetworkEvents(notifier_data->fd, notifier_data->wait_event.handle, &network_events) != 0) {
                     DWORD error = WSAGetLastError();
-                    (void)WSAEventSelect(notifier->fd(), NULL, 0);
-                    (void)thread_data->notifiers.take(notifier);
+                    (void)WSAEventSelect(notifier_data->fd, NULL, 0);
+                    for (auto* subscriber : notifier_data->subscribers) {
+                        thread_data->notifiers.remove(subscriber);
+                        subscriber->m_is_enabled = false;
+                    }
+                    notifier_data->subscribers.clear();
+                    if (!thread_data->notifier_events.take(notifier_data->fd).has_value())
+                        return Error::from_errno(EIO);
                     return Error::from_windows_error(error);
                 }
-                notifier->m_activation_type |= notification_type_from_network_events(network_events) & notifier->type();
-                event_queue.post_event(notifier, Core::Event::Type::NotifierActivation);
+                auto network_event_type = notification_type_from_network_events(network_events);
+                for (auto* subscriber : notifier_data->subscribers) {
+                    auto activation_type = network_event_type & subscriber->type();
+                    if (activation_type == NotificationType::None)
+                        continue;
+                    subscriber->m_activation_type |= activation_type;
+                    event_queue.post_event(subscriber, Core::Event::Type::NotifierActivation);
+                }
                 NTSTATUS status = g_system.NtAssociateWaitCompletionPacket(notifier_data->wait_packet.handle, thread_data->iocp.handle, notifier_data->wait_event.handle, notifier_data, NULL, 0, 0, NULL);
                 if (!NT_SUCCESS(status)) {
-                    (void)WSAEventSelect(notifier_data->notifier->fd(), NULL, 0);
-                    (void)thread_data->notifiers.take(notifier_data->notifier);
+                    (void)WSAEventSelect(notifier_data->fd, NULL, 0);
+                    for (auto* subscriber : notifier_data->subscribers) {
+                        thread_data->notifiers.remove(subscriber);
+                        subscriber->m_is_enabled = false;
+                    }
+                    notifier_data->subscribers.clear();
+                    if (!thread_data->notifier_events.take(notifier_data->fd).has_value())
+                        return Error::from_errno(EIO);
                     return error_from_ntstatus(status);
                 }
                 continue;
@@ -363,6 +382,25 @@ static ErrorOr<int> notifier_type_to_network_event(NotificationType type)
     return network_events;
 }
 
+static ErrorOr<int> network_events_for_socket(int fd, NotificationType type)
+{
+    int socket_type = 0;
+    int option_length = sizeof(socket_type);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&socket_type), &option_length) != 0)
+        return Error::from_windows_error(WSAGetLastError());
+
+    switch (socket_type) {
+    case SOCK_STREAM:
+        return FD_READ | FD_WRITE | FD_OOB | FD_ACCEPT | FD_CONNECT | FD_CLOSE;
+    case SOCK_DGRAM:
+        if (has_flag(type, NotificationType::HangUp))
+            return Error::from_errno(ENOTSUP);
+        return FD_READ | FD_WRITE;
+    default:
+        return Error::from_errno(EPROTONOSUPPORT);
+    }
+}
+
 void EventLoopManagerWindows::register_notifier(Notifier& notifier)
 {
     auto result = try_register_notifier(notifier);
@@ -383,11 +421,25 @@ ErrorOr<void> EventLoopManagerWindows::try_register_notifier(Notifier& notifier)
         return {};
     if (notifier.fd() < 0)
         return Error::from_errno(EBADF);
-    for (auto& existing : notifiers) {
-        if (existing.value->notifier && existing.value->notifier->fd() == notifier.fd())
-            return Error::from_errno(EBUSY);
+
+    // Validate the requested mask, but register a complete mask for this
+    // socket the first time it is observed. WSAEventSelect replaces the
+    // previous mask and clears its recorded events, so later subscribers can
+    // safely share this event packet without reconfiguring the Winsock socket.
+    (void)TRY(notifier_type_to_network_event(notifier.type()));
+    auto network_events = TRY(network_events_for_socket(notifier.fd(), notifier.type()));
+    auto existing_data = thread_data->notifier_events.get(notifier.fd());
+    if (existing_data.has_value()) {
+        auto* shared_data = existing_data.value();
+        TRY(shared_data->subscribers.try_append(&notifier));
+        notifiers.set(&notifier, shared_data);
+        return {};
     }
-    auto network_events = TRY(notifier_type_to_network_event(notifier.type()));
+
+    auto notifier_data = make<EventLoopNotifier>();
+    notifier_data->type = CompletionType::Notifer;
+    notifier_data->fd = notifier.fd();
+    TRY(notifier_data->subscribers.try_append(&notifier));
 
     OwnHandle event { CreateEvent(NULL, FALSE, FALSE, NULL) };
     if (!event.handle)
@@ -396,9 +448,6 @@ ErrorOr<void> EventLoopManagerWindows::try_register_notifier(Notifier& notifier)
     if (rc != 0)
         return Error::from_windows_error(WSAGetLastError());
 
-    auto notifier_data = make<EventLoopNotifier>();
-    notifier_data->type = CompletionType::Notifer;
-    notifier_data->notifier = &notifier;
     notifier_data->wait_event = move(event);
     NTSTATUS status = g_system.NtCreateWaitCompletionPacket(&notifier_data->wait_packet.handle, GENERIC_READ | GENERIC_WRITE, NULL);
     if (!NT_SUCCESS(status)) {
@@ -410,7 +459,9 @@ ErrorOr<void> EventLoopManagerWindows::try_register_notifier(Notifier& notifier)
         (void)WSAEventSelect(notifier.fd(), NULL, 0);
         return error_from_ntstatus(status);
     }
-    notifiers.set(&notifier, move(notifier_data));
+    auto* notifier_data_ptr = notifier_data.ptr();
+    thread_data->notifier_events.set(notifier.fd(), move(notifier_data));
+    notifiers.set(&notifier, notifier_data_ptr);
     return {};
 }
 
@@ -433,20 +484,33 @@ ErrorOr<void> EventLoopManagerWindows::try_unregister_notifier(Notifier& notifie
     auto maybe_notifier_data = notifiers.take(&notifier);
     if (!maybe_notifier_data.has_value())
         return {};
-    auto notifier_data = move(maybe_notifier_data.value());
-    int deselect_result = WSAEventSelect(notifier.fd(), NULL, 0);
+    auto* notifier_data = maybe_notifier_data.value();
+    size_t subscriber_index = 0;
+    while (subscriber_index < notifier_data->subscribers.size() && notifier_data->subscribers[subscriber_index] != &notifier)
+        ++subscriber_index;
+    if (subscriber_index == notifier_data->subscribers.size())
+        return Error::from_errno(EIO);
+    notifier_data->subscribers.remove(subscriber_index);
+    if (!notifier_data->subscribers.is_empty())
+        return {};
+
+    auto owned_notifier_data = thread_data->notifier_events.take(notifier_data->fd);
+    if (!owned_notifier_data.has_value())
+        return Error::from_errno(EIO);
+    auto notifier_data_owner = move(owned_notifier_data.value());
+    int deselect_result = WSAEventSelect(notifier_data->fd, NULL, 0);
     DWORD deselect_error = deselect_result == 0 ? 0 : WSAGetLastError();
     // We are removing the signalled packets since the caller no longer expects them
-    NTSTATUS status = g_system.NtCancelWaitCompletionPacket(notifier_data->wait_packet.handle, TRUE);
+    NTSTATUS status = g_system.NtCancelWaitCompletionPacket(notifier_data_owner->wait_packet.handle, TRUE);
     if (!NT_SUCCESS(status)) {
         // A failed cancellation may mean the completion is already queued. Keep
         // its packet storage registered until the event loop drains it, and
-        // sever the raw notifier pointer before callers can destroy the object.
-        notifier_data->notifier = nullptr;
-        notifier_data->cancel_pending = true;
-        if (!SetEvent(notifier_data->wait_event.handle))
+        // the subscriber list is already empty so no raw Notifier pointer is
+        // retained when callers destroy their objects.
+        notifier_data_owner->cancel_pending = true;
+        if (!SetEvent(notifier_data_owner->wait_event.handle))
             dbgln("Failed to wake the Windows event loop to drain a cancelled notifier: {}", Error::from_windows_error());
-        thread_data->cancelled_notifiers.set(notifier_data.ptr(), move(notifier_data));
+        thread_data->cancelled_notifiers.set(notifier_data_owner.ptr(), move(notifier_data_owner));
         return error_from_ntstatus(status);
     }
     // TODO: Reuse the data structure

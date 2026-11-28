@@ -683,7 +683,17 @@ int ConnectionFromClient::on_socket_callback(CURL*, int sockfd, int what, void* 
         return 0;
     }
 
-    Core::NotificationType notifier_type = Core::NotificationType::Error | Core::NotificationType::HangUp;
+    int socket_type = 0;
+    socklen_t socket_type_size = sizeof(socket_type);
+    auto socket_type_result = Core::System::getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &socket_type, &socket_type_size);
+    if (socket_type_result.is_error()) {
+        dbgln("RequestServer failed to inspect CURL socket {}: {}", sockfd, socket_type_result.error());
+        return CURLM_INTERNAL_ERROR;
+    }
+
+    Core::NotificationType notifier_type = Core::NotificationType::Error;
+    if (socket_type == SOCK_STREAM)
+        notifier_type |= Core::NotificationType::HangUp;
     if (what & CURL_POLL_IN)
         notifier_type |= Core::NotificationType::Read;
     if (what & CURL_POLL_OUT)
