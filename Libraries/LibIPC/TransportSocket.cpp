@@ -210,7 +210,13 @@ void TransportSocket::notify_read_available()
 void TransportSocket::set_up_read_hook(Function<void()> hook)
 {
     m_on_read_hook = move(hook);
-    m_read_hook_notifier = Core::Notifier::construct(m_notify_hook_read_fd->value(), Core::NotificationType::Read);
+    auto notifier_result = Core::Notifier::try_create(m_notify_hook_read_fd->value(), Core::NotificationType::Read);
+    if (notifier_result.is_error()) {
+        dbgln("TransportSocket failed to register its read hook: {}", notifier_result.error());
+        close();
+        return;
+    }
+    m_read_hook_notifier = notifier_result.release_value();
     m_read_hook_notifier->on_activation = [this] {
         VERIFY(m_notify_hook_read_fd);
         char buf[64];

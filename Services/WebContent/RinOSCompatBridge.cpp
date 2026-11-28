@@ -5054,7 +5054,13 @@ static ErrorOr<int> run_bridge()
         s_theme = theme_or_error.release_value();
     }
 
-    s_server_notifier = Core::Notifier::construct(server_fd, Core::Notifier::Type::Read);
+    auto notifier_result = Core::Notifier::try_create(server_fd, Core::Notifier::Type::Read);
+    if (notifier_result.is_error()) {
+        auto notifier_error = notifier_result.release_error();
+        cleanup_server_socket();
+        return notifier_error;
+    }
+    s_server_notifier = notifier_result.release_value();
     s_server_notifier->on_activation = [server_fd] {
         for (;;) {
             int client_fd = ::accept(server_fd, nullptr, nullptr);
