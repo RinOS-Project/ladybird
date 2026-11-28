@@ -28,6 +28,7 @@
 namespace Core::System {
 
 int windows_socketpair(SOCKET socks[2], int make_overlapped);
+static ErrorOr<HANDLE> open_nt_directory(StringView syscall_name, StringView path, bool inheritable);
 
 ErrorOr<int> open(StringView path, int options, mode_t mode)
 {
@@ -36,6 +37,24 @@ ErrorOr<int> open(StringView path, int options, mode_t mode)
 #ifdef O_NONBLOCK
     if (options & O_NONBLOCK)
         return Error::from_syscall("open"sv, ENOTSUP);
+#endif
+
+#ifdef O_DIRECTORY
+    if (options & O_DIRECTORY) {
+        // Directory handles become RootDirectory values for the native relative-open path.
+        int supported_options = O_DIRECTORY | O_CLOEXEC;
+#    ifdef O_BINARY
+        supported_options |= O_BINARY;
+#    endif
+#    ifdef O_TEXT
+        supported_options |= O_TEXT;
+#    endif
+        if (options & ~supported_options)
+            return Error::from_syscall("open"sv, ENOTSUP);
+        if ((options & O_ACCMODE) != O_RDONLY)
+            return Error::from_syscall("open"sv, EINVAL);
+        return to_fd(TRY(open_nt_directory("open"sv, path, !(options & O_CLOEXEC))));
+    }
 #endif
 
     ByteString str = path;
@@ -231,22 +250,13 @@ static ErrorOr<Vector<char16_t>> windows_path_as_utf16(StringView path, StringVi
     return buffer;
 }
 
-static ErrorOr<HANDLE> open_nt_path_relative_to_handle(StringView syscall_name, HANDLE directory_handle, StringView path,
+static ErrorOr<HANDLE> create_nt_file(StringView syscall_name, HANDLE directory_handle, Vector<char16_t>& path_buffer, size_t path_length,
     ACCESS_MASK desired_access, ULONG create_options, ULONG create_disposition, bool inheritable)
 {
-    if (path.is_empty())
+    if (path_length == 0)
         return Error::from_syscall(syscall_name, ENOENT);
-    if (path.contains('\0'))
-        return Error::from_syscall(syscall_name, EINVAL);
-
-    auto path_buffer = TRY(windows_path_as_utf16(path, syscall_name));
-    auto path_length = path_buffer.size() - 1;
-    // A drive-relative path or an NTFS alternate stream would escape the
-    // ordinary POSIX filename model. Do not reinterpret it as a dirfd lookup.
-    for (size_t index = 0; index < path_length; ++index) {
-        if (path_buffer[index] == u':')
-            return Error::from_syscall(syscall_name, EINVAL);
-    }
+    if (path_length > USHRT_MAX / sizeof(char16_t))
+        return Error::from_syscall(syscall_name, ENAMETOOLONG);
 
     UNICODE_STRING object_name = { };
     object_name.Length = static_cast<USHORT>(path_length * sizeof(char16_t));
@@ -275,6 +285,100 @@ static ErrorOr<HANDLE> open_nt_path_relative_to_handle(StringView syscall_name, 
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, create_disposition, create_options, nullptr, 0);
         if (status < 0) return Error::from_windows_error(RtlNtStatusToDosError(status));
         return file_handle;)
+}
+
+static ErrorOr<HANDLE> open_nt_path_relative_to_handle(StringView syscall_name, HANDLE directory_handle, StringView path,
+    ACCESS_MASK desired_access, ULONG create_options, ULONG create_disposition, bool inheritable)
+{
+    if (path.is_empty())
+        return Error::from_syscall(syscall_name, ENOENT);
+    if (path.contains('\0'))
+        return Error::from_syscall(syscall_name, EINVAL);
+
+    auto path_buffer = TRY(windows_path_as_utf16(path, syscall_name));
+    auto path_length = path_buffer.size() - 1;
+    // A drive-relative path or an NTFS alternate stream would escape the
+    // ordinary POSIX filename model. Do not reinterpret it as a dirfd lookup.
+    for (size_t index = 0; index < path_length; ++index) {
+        if (path_buffer[index] == u':')
+            return Error::from_syscall(syscall_name, EINVAL);
+    }
+
+    return create_nt_file(syscall_name, directory_handle, path_buffer, path_length, desired_access, create_options, create_disposition, inheritable);
+}
+
+static ErrorOr<HANDLE> open_nt_directory(StringView syscall_name, StringView path, bool inheritable)
+{
+    if (path.is_null())
+        return Error::from_syscall(syscall_name, EFAULT);
+    if (path.is_empty())
+        return Error::from_syscall(syscall_name, ENOENT);
+    if (path.contains('\0'))
+        return Error::from_syscall(syscall_name, EINVAL);
+
+    auto input_path = TRY(windows_path_as_utf16(path, syscall_name));
+    Vector<char16_t> full_path;
+    TRY(full_path.try_resize(MAX_PATH));
+    DWORD full_path_length = 0;
+    for (;;) {
+        auto length = GetFullPathNameW(reinterpret_cast<LPCWSTR>(input_path.data()), static_cast<DWORD>(full_path.size()),
+            reinterpret_cast<LPWSTR>(full_path.data()), nullptr);
+        if (length == 0)
+            return Error::from_windows_error();
+        if (length < full_path.size()) {
+            full_path_length = length;
+            break;
+        }
+        if (length >= USHRT_MAX / sizeof(char16_t))
+            return Error::from_syscall(syscall_name, ENAMETOOLONG);
+        TRY(full_path.try_resize(static_cast<size_t>(length) + 1));
+    }
+
+    auto is_ascii_equal = [&](size_t index, char expected) {
+        if (index >= full_path_length)
+            return false;
+        auto character = full_path[index];
+        if (character >= u'a' && character <= u'z')
+            character -= u'a' - u'A';
+        if (expected >= 'a' && expected <= 'z')
+            expected -= 'a' - 'A';
+        return character == static_cast<char16_t>(expected);
+    };
+
+    size_t prefix_length = 0;
+    bool is_unc = false;
+    if (full_path_length >= 8 && full_path[0] == u'\\' && full_path[1] == u'\\' && full_path[2] == u'?' && full_path[3] == u'\\'
+        && is_ascii_equal(4, 'U') && is_ascii_equal(5, 'N') && is_ascii_equal(6, 'C') && full_path[7] == u'\\') {
+        prefix_length = 8;
+        is_unc = true;
+    } else if (full_path_length >= 4 && full_path[0] == u'\\' && full_path[1] == u'\\' && (full_path[2] == u'?' || full_path[2] == u'.') && full_path[3] == u'\\') {
+        prefix_length = 4;
+    } else if (full_path_length >= 2 && full_path[0] == u'\\' && full_path[1] == u'\\') {
+        prefix_length = 2;
+        is_unc = true;
+    } else if (full_path_length >= 3 && is_ascii_equal(1, ':') && full_path[2] == u'\\') {
+        prefix_length = 0;
+    } else {
+        return Error::from_windows_error(ERROR_INVALID_NAME);
+    }
+
+    Vector<char16_t> nt_path;
+    size_t nt_prefix_length = is_unc ? 8 : 4;
+    TRY(nt_path.try_ensure_capacity(nt_prefix_length + full_path_length - prefix_length + 1));
+    if (is_unc) {
+        for (auto character : u"\\??\\UNC\\"sv)
+            TRY(nt_path.try_append(character));
+    } else {
+        for (auto character : u"\\??\\"sv)
+            TRY(nt_path.try_append(character));
+    }
+    for (size_t index = prefix_length; index < full_path_length; ++index)
+        TRY(nt_path.try_append(full_path[index]));
+    auto nt_path_length = nt_path.size();
+    TRY(nt_path.try_append(u'\0'));
+
+    return create_nt_file(syscall_name, nullptr, nt_path, nt_path_length, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, FILE_OPEN, inheritable);
 }
 
 static ErrorOr<HANDLE> open_path_for_stat(StringView path, bool nofollow)

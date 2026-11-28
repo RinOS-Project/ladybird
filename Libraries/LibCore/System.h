@@ -41,6 +41,9 @@
 #    ifndef O_ACCMODE
 #        define O_ACCMODE 0x3
 #    endif
+#    ifndef O_DIRECTORY
+#        define O_DIRECTORY 0x20000000
+#    endif
 #    define O_CLOEXEC O_NOINHERIT
 #    define STDIN_FILENO to_fd(reinterpret_cast<void*>(_get_osfhandle(_fileno(stdin))))
 #    define STDOUT_FILENO to_fd(reinterpret_cast<void*>(_get_osfhandle(_fileno(stdout))))
