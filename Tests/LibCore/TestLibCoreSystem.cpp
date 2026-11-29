@@ -8,6 +8,7 @@
 #include <AK/ScopeGuard.h>
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
+#include <LibCore/File.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
 #include <LibTest/TestCase.h>
@@ -91,6 +92,10 @@ TEST_CASE(system_openat_directory_handle)
     auto truncated_stat = TRY_OR_FAIL(Core::System::fstatat(directory_fd, "payload"sv, 0));
     EXPECT_EQ(truncated_stat.st_size, static_cast<off_t>(1));
 
+    auto nonblocking_file = TRY_OR_FAIL(Core::File::open(file_path, Core::File::OpenMode::Read | Core::File::OpenMode::Nonblocking));
+    EXPECT(!nonblocking_file->set_blocking(true).is_error());
+    EXPECT(!nonblocking_file->set_blocking(false).is_error());
+
     bool symlink_created = false;
 #if defined(AK_OS_WINDOWS)
     auto wide_link_path = TRY_OR_FAIL(utf8_path_as_wide(symlink_path));
@@ -123,3 +128,64 @@ TEST_CASE(system_openat_directory_handle)
     if (!directory_only_file_fd.is_error())
         (void)Core::System::close(directory_only_file_fd.release_value());
 }
+
+#if defined(AK_OS_WINDOWS)
+TEST_CASE(file_nonblocking_named_pipe)
+{
+    auto pipe_path = ByteString::formatted("\\\\.\\pipe\\libcore-nonblocking-{}", Core::System::getpid());
+    auto wide_pipe_path = TRY_OR_FAIL(utf8_path_as_wide(pipe_path));
+
+    auto server_pipe = CreateNamedPipeW(wide_pipe_path.data(), PIPE_ACCESS_DUPLEX,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 64, 64, 0, nullptr);
+    EXPECT(server_pipe != INVALID_HANDLE_VALUE);
+    if (server_pipe == INVALID_HANDLE_VALUE)
+        return;
+    ScopeGuard close_server_pipe = [&] { CloseHandle(server_pipe); };
+
+    auto file = TRY_OR_FAIL(Core::File::open(pipe_path, Core::File::OpenMode::ReadWrite | Core::File::OpenMode::Nonblocking));
+    EXPECT(!Core::System::is_socket(file->fd()));
+
+    auto duplicate_fd = TRY_OR_FAIL(Core::System::dup(file->fd()));
+    EXPECT(!Core::System::is_socket(duplicate_fd));
+    EXPECT(!Core::System::close(duplicate_fd).is_error());
+
+    if (!ConnectNamedPipe(server_pipe, nullptr)) {
+        auto error = GetLastError();
+        EXPECT_EQ(error, static_cast<DWORD>(ERROR_PIPE_CONNECTED));
+        if (error != ERROR_PIPE_CONNECTED)
+            return;
+    }
+
+    EXPECT(!file->set_blocking(true).is_error());
+    EXPECT(!file->set_blocking(false).is_error());
+
+    u8 byte = 0;
+    auto empty_read = file->read_some(Bytes { &byte, 1 });
+    EXPECT(empty_read.is_error());
+    if (empty_read.is_error())
+        EXPECT_EQ(empty_read.error().code(), EAGAIN);
+
+    DWORD bytes_transferred = 0;
+    u8 server_byte = 's';
+    auto server_write_succeeded = WriteFile(server_pipe, &server_byte, 1, &bytes_transferred, nullptr);
+    EXPECT(server_write_succeeded);
+    EXPECT_EQ(bytes_transferred, 1u);
+
+    int bytes_available = 0;
+    EXPECT(!Core::System::ioctl(file->fd(), FIONREAD, &bytes_available).is_error());
+    EXPECT_EQ(bytes_available, 1);
+
+    auto received = TRY_OR_FAIL(file->read_some(Bytes { &byte, 1 }));
+    EXPECT_EQ(received.size(), 1u);
+    EXPECT_EQ(byte, static_cast<u8>('s'));
+
+    EXPECT_EQ(TRY_OR_FAIL(file->write_some("c"sv.bytes())), 1u);
+    bytes_transferred = 0;
+    auto server_read_succeeded = ReadFile(server_pipe, &server_byte, 1, &bytes_transferred, nullptr);
+    EXPECT(server_read_succeeded);
+    if (!server_read_succeeded)
+        return;
+    EXPECT_EQ(bytes_transferred, 1u);
+    EXPECT_EQ(server_byte, static_cast<u8>('c'));
+}
+#endif

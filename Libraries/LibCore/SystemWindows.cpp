@@ -29,20 +29,82 @@ namespace Core::System {
 
 int windows_socketpair(SOCKET socks[2], int make_overlapped);
 static ErrorOr<HANDLE> open_nt_directory(StringView syscall_name, StringView path, bool inheritable);
+static ErrorOr<Vector<char16_t>> windows_path_as_utf16(StringView path, StringView syscall_name);
+static ErrorOr<int> open_named_pipe(StringView path, int options, bool nonblocking);
+
+static bool requests_nonblocking_io(int options)
+{
+    if (options & nonblocking_open_flag)
+        return true;
+#ifdef O_NONBLOCK
+    if (options & O_NONBLOCK)
+        return true;
+#endif
+    return false;
+}
+
+static bool is_named_pipe_path(StringView path)
+{
+    auto is_separator = [&](size_t index) { return path[index] == '/' || path[index] == '\\'; };
+    auto matches_ascii_case_insensitively = [&](size_t offset, StringView value) {
+        if (offset + value.length() > path.length())
+            return false;
+        for (size_t index = 0; index < value.length(); ++index) {
+            auto path_character = path[offset + index];
+            if (path_character == '/')
+                path_character = '\\';
+            auto value_character = value[index];
+            if (path_character >= 'A' && path_character <= 'Z')
+                path_character += 'a' - 'A';
+            if (value_character >= 'A' && value_character <= 'Z')
+                value_character += 'a' - 'A';
+            if (path_character != value_character)
+                return false;
+        }
+        return true;
+    };
+
+    if (path.length() >= 9 && is_separator(0) && is_separator(1) && matches_ascii_case_insensitively(2, ".\\pipe\\"sv))
+        return true;
+
+    // Remote named pipes use \\server\pipe\name (or the extended UNC form).
+    // Do not let a nonblocking request fall through to the CRT open path,
+    // which may wait for a server.
+    if (path.length() < 10 || !is_separator(0) || !is_separator(1))
+        return false;
+    size_t server_start = 2;
+    if (path.length() >= 8 && path[2] == '?' && is_separator(3) && matches_ascii_case_insensitively(4, "UNC\\"sv))
+        server_start = 8;
+    size_t server_end = server_start;
+    while (server_end < path.length() && !is_separator(server_end))
+        ++server_end;
+    if (server_end == server_start || server_end + 6 > path.length() || !is_separator(server_end))
+        return false;
+    auto pipe_component = server_end + 1;
+    if (!matches_ascii_case_insensitively(pipe_component, "pipe"sv))
+        return false;
+    auto pipe_name_separator = pipe_component + 4;
+    return pipe_name_separator < path.length() && is_separator(pipe_name_separator);
+}
 
 ErrorOr<int> open(StringView path, int options, mode_t mode)
 {
-    if (options & nonblocking_open_flag)
-        return Error::from_syscall("open"sv, ENOTSUP);
-#ifdef O_NONBLOCK
-    if (options & O_NONBLOCK)
-        return Error::from_syscall("open"sv, ENOTSUP);
-#endif
+    if (path.is_null())
+        return Error::from_syscall("open"sv, EFAULT);
+    if (path.contains('\0'))
+        return Error::from_syscall("open"sv, EINVAL);
+
+    auto nonblocking = requests_nonblocking_io(options);
+    if (is_named_pipe_path(path))
+        return open_named_pipe(path, options, nonblocking);
 
 #ifdef O_DIRECTORY
     if (options & O_DIRECTORY) {
         // Directory handles become RootDirectory values for the native relative-open path.
-        int supported_options = O_DIRECTORY | O_CLOEXEC;
+        int supported_options = O_DIRECTORY | O_CLOEXEC | nonblocking_open_flag;
+#    ifdef O_NONBLOCK
+        supported_options |= O_NONBLOCK;
+#    endif
 #    ifdef O_BINARY
         supported_options |= O_BINARY;
 #    endif
@@ -58,11 +120,18 @@ ErrorOr<int> open(StringView path, int options, mode_t mode)
 #endif
 
     ByteString str = path;
-    int fd = _open(str.characters(), options | O_BINARY | _O_OBTAIN_DIR, mode);
+    auto crt_options = options & ~nonblocking_open_flag;
+#ifdef O_NONBLOCK
+    crt_options &= ~O_NONBLOCK;
+#endif
+    int fd = _open(str.characters(), crt_options | O_BINARY | _O_OBTAIN_DIR, mode);
     if (fd < 0)
         return Error::from_syscall("open"sv, errno);
     ScopeGuard guard = [&] { _close(fd); };
-    return dup(_get_osfhandle(fd));
+    auto native_handle = _get_osfhandle(fd);
+    if (nonblocking && GetFileType(reinterpret_cast<HANDLE>(native_handle)) != FILE_TYPE_DISK)
+        return Error::from_syscall("open"sv, ENOTSUP);
+    return dup(native_handle);
 }
 
 ErrorOr<void> close(int handle)
@@ -74,22 +143,34 @@ ErrorOr<void> close(int handle)
         if (!CloseHandle(to_handle(handle)))
             return Error::from_windows_error();
     }
-    return {};
+    return { };
 }
 
 ErrorOr<size_t> read(int handle, Bytes buffer)
 {
     DWORD n_read = 0;
-    if (!ReadFile(to_handle(handle), buffer.data(), buffer.size(), &n_read, NULL))
-        return Error::from_windows_error();
+    auto bytes_to_read = static_cast<DWORD>(min(buffer.size(), static_cast<size_t>(MAXDWORD)));
+    if (!ReadFile(to_handle(handle), buffer.data(), bytes_to_read, &n_read, NULL)) {
+        auto error = GetLastError();
+        if (error == ERROR_NO_DATA || error == ERROR_PIPE_LISTENING)
+            return Error::from_syscall("read"sv, EAGAIN);
+        return Error::from_windows_error(error);
+    }
     return n_read;
 }
 
 ErrorOr<size_t> write(int handle, ReadonlyBytes buffer)
 {
     DWORD n_written = 0;
-    if (!WriteFile(to_handle(handle), buffer.data(), buffer.size(), &n_written, NULL))
-        return Error::from_windows_error();
+    auto bytes_to_write = static_cast<DWORD>(min(buffer.size(), static_cast<size_t>(MAXDWORD)));
+    if (!WriteFile(to_handle(handle), buffer.data(), bytes_to_write, &n_written, NULL)) {
+        auto error = GetLastError();
+        if (error == ERROR_NO_DATA || error == ERROR_PIPE_LISTENING)
+            return Error::from_syscall("write"sv, EAGAIN);
+        return Error::from_windows_error(error);
+    }
+    if (!buffer.is_empty() && n_written == 0 && GetFileType(to_handle(handle)) == FILE_TYPE_PIPE)
+        return Error::from_syscall("write"sv, EAGAIN);
     return n_written;
 }
 
@@ -139,15 +220,53 @@ ErrorOr<struct stat> fstat(int handle)
     return st;
 }
 
-ErrorOr<void> ioctl(int fd, unsigned request, ...)
+ErrorOr<void> ioctl(int fd, unsigned request, int* arg)
 {
-    va_list ap;
-    va_start(ap, request);
-    u_long* arg = va_arg(ap, u_long*);
-    va_end(ap);
-    if (::ioctlsocket(fd, request, arg) == SOCKET_ERROR)
-        return Error::from_windows_error();
-    return {};
+    if (fd < 0)
+        return Error::from_syscall("ioctl"sv, EBADF);
+    if (!arg)
+        return Error::from_syscall("ioctl"sv, EFAULT);
+
+    auto socket = is_socket(fd);
+    auto handle = to_handle(fd);
+    auto file_type = GetFileType(handle);
+
+    if (request == FIONBIO) {
+        if (socket) {
+            u_long nonblocking = *arg ? 1 : 0;
+            if (::ioctlsocket(fd, request, &nonblocking) == SOCKET_ERROR)
+                return Error::from_windows_error();
+            return { };
+        }
+        if (file_type == FILE_TYPE_DISK)
+            return { };
+        if (file_type == FILE_TYPE_PIPE) {
+            DWORD pipe_mode = PIPE_READMODE_BYTE | (*arg ? PIPE_NOWAIT : PIPE_WAIT);
+            if (!SetNamedPipeHandleState(handle, &pipe_mode, nullptr, nullptr))
+                return Error::from_windows_error();
+            return { };
+        }
+        return Error::from_syscall("ioctl"sv, ENOTSUP);
+    }
+
+    if (request == FIONREAD) {
+        if (socket) {
+            u_long bytes_available = 0;
+            if (::ioctlsocket(fd, request, &bytes_available) == SOCKET_ERROR)
+                return Error::from_windows_error();
+            *arg = bytes_available > INT_MAX ? INT_MAX : static_cast<int>(bytes_available);
+            return { };
+        }
+        if (file_type == FILE_TYPE_PIPE) {
+            DWORD bytes_available = 0;
+            if (!PeekNamedPipe(handle, nullptr, 0, nullptr, &bytes_available, nullptr))
+                return Error::from_windows_error();
+            *arg = bytes_available > INT_MAX ? INT_MAX : static_cast<int>(bytes_available);
+            return { };
+        }
+    }
+
+    return Error::from_syscall("ioctl"sv, ENOTSUP);
 }
 
 ErrorOr<ByteString> getcwd()
@@ -248,6 +367,71 @@ static ErrorOr<Vector<char16_t>> windows_path_as_utf16(StringView path, StringVi
     }
     TRY(buffer.try_append(u'\0'));
     return buffer;
+}
+
+static ErrorOr<int> open_named_pipe(StringView path, int options, bool nonblocking)
+{
+    if (path.is_null())
+        return Error::from_syscall("open"sv, EFAULT);
+    if (!is_named_pipe_path(path))
+        return Error::from_syscall("open"sv, ENOTSUP);
+
+    int supported_options = O_ACCMODE | O_CREAT | O_TRUNC | O_EXCL | O_APPEND | O_CLOEXEC | nonblocking_open_flag;
+#ifdef O_NONBLOCK
+    supported_options |= O_NONBLOCK;
+#endif
+#ifdef O_BINARY
+    supported_options |= O_BINARY;
+#endif
+#ifdef O_TEXT
+    supported_options |= O_TEXT;
+#endif
+    if (options & ~supported_options)
+        return Error::from_syscall("open"sv, ENOTSUP);
+    if ((options & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL))
+        return Error::from_syscall("open"sv, ENOTSUP);
+
+    ACCESS_MASK desired_access = 0;
+    switch (options & O_ACCMODE) {
+    case O_RDONLY:
+        desired_access = GENERIC_READ | FILE_WRITE_ATTRIBUTES;
+        break;
+    case O_WRONLY:
+        desired_access = GENERIC_WRITE | FILE_READ_ATTRIBUTES;
+        break;
+    case O_RDWR:
+        desired_access = GENERIC_READ | GENERIC_WRITE;
+        break;
+    default:
+        return Error::from_syscall("open"sv, EINVAL);
+    }
+
+    auto path_buffer = TRY(windows_path_as_utf16(path, "open"sv));
+    SECURITY_ATTRIBUTES security_attributes = { .nLength = sizeof(SECURITY_ATTRIBUTES), .lpSecurityDescriptor = nullptr, .bInheritHandle = !(options & O_CLOEXEC) };
+    HANDLE pipe_handle = INVALID_HANDLE_VALUE;
+    for (;;) {
+        pipe_handle = CreateFileW(reinterpret_cast<LPCWSTR>(path_buffer.data()), desired_access,
+            0, &security_attributes, OPEN_EXISTING, 0, nullptr);
+        if (pipe_handle != INVALID_HANDLE_VALUE)
+            break;
+
+        auto error = GetLastError();
+        if (error != ERROR_PIPE_BUSY)
+            return Error::from_windows_error(error);
+        if (nonblocking)
+            return Error::from_syscall("open"sv, EAGAIN);
+        if (!WaitNamedPipeW(reinterpret_cast<LPCWSTR>(path_buffer.data()), NMPWAIT_WAIT_FOREVER))
+            return Error::from_windows_error();
+    }
+
+    // PIPE_NOWAIT supplies immediate EAGAIN-style reads on synchronous handles.
+    DWORD pipe_mode = PIPE_READMODE_BYTE | (nonblocking ? PIPE_NOWAIT : PIPE_WAIT);
+    if (!SetNamedPipeHandleState(pipe_handle, &pipe_mode, nullptr, nullptr)) {
+        auto error = Error::from_windows_error();
+        CloseHandle(pipe_handle);
+        return error;
+    }
+    return to_fd(pipe_handle);
 }
 
 static ErrorOr<HANDLE> create_nt_file(StringView syscall_name, HANDLE directory_handle, Vector<char16_t>& path_buffer, size_t path_length,
@@ -418,14 +602,15 @@ ErrorOr<int> openat(int directory_fd, StringView path, int options, mode_t mode)
 {
     if (path.is_null())
         return Error::from_syscall("openat"sv, EFAULT);
-    if (options & nonblocking_open_flag)
-        return Error::from_syscall("openat"sv, ENOTSUP);
     if (path.contains('\0'))
         return Error::from_syscall("openat"sv, EINVAL);
     if (directory_fd == AT_FDCWD || is_absolute_windows_path(path))
         return open(path, options, mode);
 
-    int supported_options = O_ACCMODE | O_CREAT | O_TRUNC | O_EXCL | O_APPEND | O_CLOEXEC;
+    int supported_options = O_ACCMODE | O_CREAT | O_TRUNC | O_EXCL | O_APPEND | O_CLOEXEC | nonblocking_open_flag;
+#ifdef O_NONBLOCK
+    supported_options |= O_NONBLOCK;
+#endif
 #ifdef O_BINARY
     supported_options |= O_BINARY;
 #endif
@@ -434,10 +619,6 @@ ErrorOr<int> openat(int directory_fd, StringView path, int options, mode_t mode)
 #endif
 #ifdef O_DIRECTORY
     supported_options |= O_DIRECTORY;
-#endif
-#ifdef O_NONBLOCK
-    if (options & O_NONBLOCK)
-        return Error::from_syscall("openat"sv, ENOTSUP);
 #endif
     if (options & ~supported_options)
         return Error::from_syscall("openat"sv, ENOTSUP);
@@ -476,6 +657,10 @@ ErrorOr<int> openat(int directory_fd, StringView path, int options, mode_t mode)
         create_options |= FILE_DIRECTORY_FILE;
 #endif
     auto file_handle = TRY(open_nt_path_relative_to_handle("openat"sv, to_handle(directory_fd), path, desired_access, create_options, create_disposition, !(options & O_CLOEXEC)));
+    if (requests_nonblocking_io(options) && GetFileType(file_handle) != FILE_TYPE_DISK) {
+        CloseHandle(file_handle);
+        return Error::from_syscall("openat"sv, ENOTSUP);
+    }
     return to_fd(file_handle);
 }
 
@@ -550,8 +735,13 @@ ErrorOr<int> dup(int handle)
 
 bool is_socket(int handle)
 {
-    // FILE_TYPE_PIPE is returned for sockets and pipes. We don't use Windows pipes.
-    return GetFileType(to_handle(handle)) == FILE_TYPE_PIPE;
+    // GetFileType reports FILE_TYPE_PIPE for both Winsock sockets and named pipes.
+    if (GetFileType(to_handle(handle)) != FILE_TYPE_PIPE)
+        return false;
+
+    int socket_type = 0;
+    int socket_type_size = sizeof(socket_type);
+    return ::getsockopt(static_cast<SOCKET>(handle), SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&socket_type), &socket_type_size) == 0;
 }
 
 ErrorOr<void> bind(int sockfd, struct sockaddr const* name, socklen_t name_size)

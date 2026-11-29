@@ -295,15 +295,13 @@ ErrorOr<ByteString> getcwd()
     return string_cwd;
 }
 
-ErrorOr<void> ioctl(int fd, unsigned request, ...)
+ErrorOr<void> ioctl(int fd, unsigned request, int* argument)
 {
-    va_list ap;
-    va_start(ap, request);
-    void* arg = va_arg(ap, void*);
-    va_end(ap);
-    if (::ioctl(fd, request, arg) < 0)
+    if (!argument)
+        return Error::from_syscall("ioctl"sv, EFAULT);
+    if (::ioctl(fd, request, argument) < 0)
         return Error::from_syscall("ioctl"sv, errno);
-    return {};
+    return { };
 }
 
 ErrorOr<struct termios> tcgetattr(int fd)

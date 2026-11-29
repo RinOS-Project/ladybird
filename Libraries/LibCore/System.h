@@ -80,9 +80,9 @@ struct sockaddr;
 namespace Core::System {
 
 #if defined(AK_OS_WINDOWS)
-// Internal marker carried from File::OpenMode to the Windows backend. Windows
-// LibCore does not currently open synchronous handles with overlapped I/O, so
-// this marker is rejected before the CRT sees it.
+// Internal marker carried from File::OpenMode to the Windows backend. Named
+// pipes use PIPE_NOWAIT; regular files keep their native always-ready
+// behavior. The marker is stripped before any CRT open call.
 inline constexpr int nonblocking_open_flag = 0x40000000;
 #endif
 
@@ -115,7 +115,7 @@ CORE_API ErrorOr<size_t> write(int fd, ReadonlyBytes buffer);
 CORE_API ErrorOr<int> dup(int source_fd);
 ErrorOr<int> dup2(int source_fd, int destination_fd);
 CORE_API ErrorOr<ByteString> getcwd();
-CORE_API ErrorOr<void> ioctl(int fd, unsigned request, ...);
+CORE_API ErrorOr<void> ioctl(int fd, unsigned request, int* argument);
 ErrorOr<struct termios> tcgetattr(int fd);
 ErrorOr<void> tcsetattr(int fd, int optional_actions, struct termios const&);
 CORE_API ErrorOr<void> chmod(StringView pathname, mode_t mode);

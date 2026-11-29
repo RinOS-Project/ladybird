@@ -34,15 +34,14 @@ ErrorOr<NonnullOwnPtr<File>> File::adopt_fd(int fd, OpenMode mode, ShouldCloseFi
         return Error::from_errno(EINVAL);
     }
 
-#if defined(AK_OS_WINDOWS)
-    // Windows handles opened by LibCore use synchronous I/O. Accepting this
-    // mode would make reads and writes block despite the caller's request.
-    if (has_flag(mode, OpenMode::Nonblocking))
-        return Error::from_errno(ENOTSUP);
-#endif
-
     auto file = TRY(adopt_nonnull_own_or_enomem(new (nothrow) File(mode, should_close_file_descriptor)));
     file->m_fd = fd;
+#if defined(AK_OS_WINDOWS)
+    if (has_flag(mode, OpenMode::Nonblocking)) {
+        int nonblocking = 1;
+        TRY(System::ioctl(fd, FIONBIO, &nonblocking));
+    }
+#endif
     return file;
 }
 
@@ -208,7 +207,7 @@ ErrorOr<size_t> File::tell() const
 
 ErrorOr<void> File::truncate(size_t length)
 {
-    if (length > static_cast<size_t>(NumericLimits<off_t>::max()))
+    if (length > static_cast<size_t>((NumericLimits<off_t>::max)()))
         return Error::from_string_literal("Length is larger than the maximum supported length");
 
     m_file_offset = min(length, m_file_offset);
