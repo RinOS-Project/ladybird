@@ -29,7 +29,7 @@ ErrorOr<NonnullOwnPtr<ReadStream>> ReadStream::create(int reader_fd)
 #else
     auto file = TRY(Core::File::adopt_fd(reader_fd, Core::File::OpenMode::Read));
     auto notifier = TRY(Core::Notifier::try_create(reader_fd, Core::Notifier::Type::Read));
-    return adopt_own(*new ReadStream(move(file), notifier.release_value()));
+    return adopt_own(*new ReadStream(move(file), move(notifier)));
 #endif
 }
 
